@@ -329,6 +329,8 @@ htmlcov/
 # Docker
 docker-compose.override.yml
 .dockerignore
+!backend/.dockerignore
+backend/.runtime/
 
 # Kubernetes
 *.kubeconfig
@@ -403,3 +405,13 @@ Thumbs.db
 ~$*.doc*
 ~$*.xls*
 ~$*.ppt*
+
+# Local settings, staged legal snapshots and database sidecars
+.env.*
+!.env.example
+.streamlit/secrets.toml
+backend/data/staging/
+*.sqlite3-*
+*.sqlite-*
+*.db-*
+.ruff_cache/
