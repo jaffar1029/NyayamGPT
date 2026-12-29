@@ -249,7 +249,7 @@ def decode_token(
         dict: Decoded payload or None if invalid
     """
     try:
-        options = {"verify_exp": verify_exp}
+        options = {"verify_exp": verify_exp, "require": ["sub", "exp", "jti", "type"]}
         payload = jwt.decode(
             token,
             JWT_SECRET_KEY,

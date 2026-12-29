@@ -104,6 +104,13 @@ class UserCreate(BaseModel, PasswordMixin):
         description="Preferred language code (en, hi, etc.)",
     )
     
+    @field_validator("role")
+    @classmethod
+    def public_signup_role(cls, value: UserRole) -> UserRole:
+        if value != UserRole.CITIZEN:
+            raise ValueError("Privileged roles cannot be assigned during signup")
+        return value
+
     @field_validator("password")
     @classmethod
     def check_password_strength(cls, v: str) -> str:

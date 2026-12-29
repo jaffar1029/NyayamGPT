@@ -424,7 +424,7 @@ async def revoke_refresh_token(db: AsyncSession, token: str) -> bool:
     
     result = await db.execute(
         update(RefreshToken)
-        .where(RefreshToken.token_hash == token_hash)
+        .where(RefreshToken.token_hash == token_hash, RefreshToken.is_revoked.is_(False))
         .values(is_revoked=True)
     )
     

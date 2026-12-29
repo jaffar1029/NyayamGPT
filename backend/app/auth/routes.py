@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import crud
+from app.core.limiter import limiter
 from app.auth.dependencies import (
     get_current_active_user,
     get_current_verified_user,
@@ -70,6 +71,7 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
     summary="Create a new account",
     description="Register a new user with email and password.",
 )
+@limiter.limit("3/minute")
 async def signup(
     user_data: UserCreate,
     request: Request,
@@ -154,6 +156,7 @@ async def signup(
     summary="Login to account",
     description="Authenticate with email and password.",
 )
+@limiter.limit("5/minute")
 async def login(
     credentials: UserLogin,
     request: Request,
@@ -287,6 +290,7 @@ async def login(
     summary="Refresh access token",
     description="Get new access token using refresh token.",
 )
+@limiter.limit("10/minute")
 async def refresh_token(
     token_data: TokenRefresh,
     request: Request,
@@ -333,7 +337,7 @@ async def refresh_token(
     # Get user
     user = await crud.get_user_by_id(db, user_id)
     
-    if not user or not user.is_active or user.is_deleted:
+    if not user or not user.is_active or user.is_deleted or user.is_locked:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account is no longer valid",
@@ -352,7 +356,8 @@ async def refresh_token(
     new_refresh_token = create_refresh_token(new_token_data)
     
     # Token rotation: revoke old, create new
-    await crud.revoke_refresh_token(db, token_data.refresh_token)
+    if not await crud.revoke_refresh_token(db, token_data.refresh_token):
+        raise AuthenticationError(detail="Refresh token already used")
     
     client_info = await get_client_info(request)
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
@@ -387,6 +392,7 @@ async def refresh_token(
 )
 async def logout(
     token_data: TokenRefresh,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
@@ -394,9 +400,14 @@ async def logout(
     Logout from current session.
     
     - Revokes the provided refresh token
-    - Access token will expire naturally
+    - Revoke this access token immediately
     """
-    await crud.revoke_refresh_token(db, token_data.refresh_token)
+    token = request.headers["authorization"].split(None, 1)[1]
+    await crud.blacklist_token(db, get_token_jti(token), current_user.id,
+                               get_token_expiry(token), reason="logout")
+    refresh_payload = decode_token(token_data.refresh_token, token_type="refresh")
+    if refresh_payload and refresh_payload.get("sub") == current_user.id:
+        await crud.revoke_refresh_token(db, token_data.refresh_token)
     
     logger.info("User logged out", user_id=current_user.id)
     
