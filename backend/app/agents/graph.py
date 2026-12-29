@@ -11,12 +11,15 @@ Architecture:
 """
 
 import time
+import json
+from functools import wraps
 from typing import Any, Optional
 
 from langgraph.graph import StateGraph, END
 from opentelemetry import trace
 
 from app.core.config import settings
+from app.services.llm_client import LLMError
 from app.core.logging import logger
 from app.agents.types import GraphState
 from app.agents.nodes import (
@@ -46,6 +49,18 @@ from app.agents.nodes import (
 tracer = trace.get_tracer(__name__)
 
 
+def _timed(node):
+    @wraps(node)
+    async def measured(state):
+        start = time.perf_counter()
+        try:
+            return await node(state)
+        finally:
+            logger.info("Pipeline stage", stage=node.__name__,
+                        elapsed_ms=round((time.perf_counter() - start) * 1000))
+    return measured
+
+
 def create_legal_assistant_graph() -> StateGraph:
     """
     Create the LangGraph workflow for the legal assistant.
@@ -54,11 +69,11 @@ def create_legal_assistant_graph() -> StateGraph:
     1. Classify Intent (combined translate+classify, 1 LLM call)
     2. If clarification needed → Collect details → Return question
     3. If clear → Rewrite+Expand query (combined, 1 LLM call) → Classify → Retrieve docs
-    4. Generate draft (with simplification built-in, 1 LLM call) → Validate (1 attempt max)
-    5. Severity check (local regex, no LLM) → Extract citations (regex, no LLM)
+    4. Generate draft (with simplification built-in, 1 LLM call) → Validate (bounded refinement)
+    5. Severity check (local regex, no LLM) → Extract citations (local first)
     6. Resolve citations (parallel HTTP) → Finalize
     
-    Total LLM calls: ~3-4 (down from ~10-12)
+    Typical legal query: 3-4 calls before optional refinement or citation extraction.
     
     Returns:
         StateGraph: Compiled LangGraph workflow
@@ -68,20 +83,20 @@ def create_legal_assistant_graph() -> StateGraph:
     workflow = StateGraph(GraphState)
     
     # Add nodes
-    workflow.add_node("classify_intent", node_classify_intent)
+    workflow.add_node("classify_intent", _timed(node_classify_intent))
     workflow.add_node("collect_missing_details", node_collect_missing_details)
     workflow.add_node("conversational_response", node_conversational_response)
-    workflow.add_node("rewrite_query", node_rewrite_query)  # Now does rewrite+expand combined
+    workflow.add_node("rewrite_query", _timed(node_rewrite_query))  # Now does rewrite+expand combined
     workflow.add_node("classify_query", node_classify_query_for_constrained_rag)
     workflow.add_node("expand_query", node_expand_query)  # Passthrough (already done in rewrite)
     workflow.add_node("retrieve_docs", node_retrieve_docs)
-    workflow.add_node("draft_answer", node_draft_answer)
+    workflow.add_node("draft_answer", _timed(node_draft_answer))
     workflow.add_node("draft_document", node_draft_document)
-    workflow.add_node("validate_answer", node_validate_answer)
+    workflow.add_node("validate_answer", _timed(node_validate_answer))
     workflow.add_node("validate_severity", node_validate_severity)  # Now local regex (no LLM)
     workflow.add_node("simplify_output", node_simplify_output)  # Passthrough (built into draft)
-    workflow.add_node("extract_citations", node_extract_citations)  # Now regex-first
-    workflow.add_node("resolve_citations", node_resolve_citations)  # Now parallel resolution
+    workflow.add_node("extract_citations", _timed(node_extract_citations))  # Now regex-first
+    workflow.add_node("resolve_citations", _timed(node_resolve_citations))  # Now parallel resolution
     workflow.add_node("finalize_response", node_finalize_response)
     
     # Set entry point
@@ -109,7 +124,7 @@ def create_legal_assistant_graph() -> StateGraph:
     workflow.add_edge("draft_document", "finalize_response")
     
     # Main processing path
-    workflow.add_node("search_case_law", node_search_case_law)
+    workflow.add_node("search_case_law", _timed(node_search_case_law))
     
     workflow.add_edge("rewrite_query", "classify_query")      # Classify before expand
     workflow.add_edge("classify_query", "expand_query")       # Passthrough (already expanded)
@@ -217,9 +232,9 @@ class LegalAssistantService:
         cache = await get_cache_service()
         
         # Check cache (include history in key if present to avoid stale context)
-        cache_key_suffix = str(len(chat_history)) if chat_history else "0"
-        cache_key = cache.generate_key("query", query, language, mode + cache_key_suffix)
-        cached_result = await cache.get(cache_key)
+        scope = json.dumps([list(settings.llm_models.items()), session_id, query, language, mode, chat_history or []], sort_keys=True)
+        cache_key = cache.generate_key("query:v4", scope)
+        cached_result = await cache.get(cache_key) if session_id else None
         if cached_result:
             logger.info("Cache hit", query=query)
             span.set_attribute("cache_hit", True)
@@ -265,7 +280,7 @@ class LegalAssistantService:
             response = self._build_response(final_state, processing_time)
             
             # Cache successful responses
-            if response.get("success") and not response.get("needs_clarification"):
+            if session_id and response.get("success") and response.get("is_valid"):
                 await cache.set(cache_key, response)
             
             logger.info(
@@ -276,7 +291,13 @@ class LegalAssistantService:
             )
             
             return response
-            
+
+        except LLMError as exc:
+            return {
+                "success": False, "error": str(exc), "is_valid": False,
+                "answer": "The answer service is unavailable. Please try again later.",
+                "citations": [], "processing_time_ms": int((time.time() - start_time) * 1000)
+            }
         except Exception as e:
             span.set_attribute("error", True)
             span.set_attribute("error.message", str(e))
@@ -317,6 +338,7 @@ class LegalAssistantService:
             "answer": state.get("final_answer", ""),
             "citations": state.get("citations", []),
             "is_valid": state.get("is_valid", False),
+            "validation_unavailable": state.get("validation_unavailable", False),
             "validation_attempts": state.get("validation_attempts", 0),
             "intent": state.get("intent", ""),
             "processing_time_ms": processing_time,

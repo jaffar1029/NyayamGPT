@@ -49,6 +49,8 @@ class CacheService:
         
     async def connect(self) -> bool:
         """Initialize Redis connection."""
+        if not settings.redis_url:
+            return False
         try:
             self.redis = redis.from_url(
                 settings.redis_url,
@@ -60,7 +62,7 @@ class CacheService:
             # Test connection
             await self.redis.ping()
             self._connected = True
-            logger.info("Redis connection established", url=settings.redis_url)
+            logger.info("Redis connection established")
             return True
         except Exception as e:
             logger.warning("Redis connection failed, caching disabled", error=str(e))

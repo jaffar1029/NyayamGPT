@@ -13,6 +13,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
+from app.services.llm_client import LLMError
 from app.core.logging import logger
 from app.agents.reasoning import validate_answer, refine_answer
 
@@ -149,6 +150,8 @@ def _contains_forbidden_headings(answer: str) -> bool:
                 if 1 <= len(words) <= 5 and all(word.isalpha() for word in words):
                     return True
         # Headings without punctuation but written as short title-case strings
+        if re.search(r"[.!?](?:\s*\[\d+\])*$", normalized_no_markup):
+            continue
         words_original = normalized_no_markup.split()
         if 1 <= len(words_original) <= 5:
             alpha_words = [word for word in words_original if word[0].isalpha()]
@@ -233,6 +236,12 @@ class ValidatorState:
     is_validated: bool = False
 
 
+def _normalize_references(answer: str) -> str:
+    """Map alternate numeric markers to the same evidence indices before validation."""
+    answer = re.sub(r"【\s*(\d+)\s*】|\[Document\s+(\d+)\]", lambda m: f"[{m[1] or m[2]}]", answer)
+    return re.sub(r"(\[\d+\])\1+", r"\1", answer)
+
+
 class ValidatorAgent:
     """
     Agent for validating and improving legal answers.
@@ -274,10 +283,13 @@ class ValidatorAgent:
         citation_patterns = [
             r'Section \d+',
             r'Art(?:icle)? \d+',
-            r'BNS|BNSS|BSA|CPC|MVA|NIA|HMA|IDA',
+            r'\b(?:BNSS|BNS|BSA|CPC|MVA|NIA|HMA|IDA)\b',
             r'§\s*\d+',
         ]
         citations_found = set()
+        # Count numbered references only when the referenced evidence exists.
+        available = set(re.findall(r"\[Document (\d+)\]", context))
+        citations_found.update(available.intersection(re.findall(r"\[(\d+)\]", answer)))
         for pattern in citation_patterns:
             citations_found.update(re.findall(pattern, answer, re.IGNORECASE))
         
@@ -359,6 +371,18 @@ class ValidatorAgent:
             
             # Adjust is_valid based on mode strictness
             strictness = self.config.get("strictness", 0.7)
+            available = set(re.findall(r"\[Document (\d+)\]", context))
+            if available:
+                invalid = set(re.findall(r"\[(\d+)\]", answer)) - available
+                result.hallucinated_citations.extend(f"Unsupported reference [{i}]" for i in invalid)
+            fir = r"\b(?:F\.?I\.?R\.?s?|first information reports?)\b"
+            if re.search(fir, answer, re.I) and not re.search(fir, context, re.I):
+                result.is_valid = False
+                result.problems.append("FIR procedure is not supported by the supplied evidence")
+                result.required_fixes.append("Remove unsupported police filing and investigation advice")
+            if result.hallucinated_citations:
+                result.problems.extend(result.hallucinated_citations)
+                result.is_valid = False
             if result.overall_score < strictness:
                 result.is_valid = False
                 if mode_issues:
@@ -376,7 +400,10 @@ class ValidatorAgent:
                 score=result.overall_score,
                 problems=len(result.problems),
                 mode=self.mode,
-                mode_issues=len(mode_issues)
+                mode_issues=len(mode_issues),
+                below_threshold=result.overall_score < strictness,
+                unsupported_citations=len(result.hallucinated_citations),
+                validator_error="Retry validation" in result.required_fixes
             )
             
             return result
@@ -468,6 +495,7 @@ class ValidatorAgent:
                 max_attempts=state.max_attempts
             )
             
+            state.current_answer = _normalize_references(state.current_answer)
             # Validate current answer
             validation = await self.validate(
                 state.query,
@@ -497,13 +525,29 @@ class ValidatorAgent:
                 )
                 break
             
-            # Refine the answer
-            state.current_answer = await self.refine(
-                state.query,
-                state.context,
-                state.current_answer,
-                validation
-            )
+            # Do not repeat the same correction when validation made no progress.
+            if len(state.validation_history) > 1:
+                previous = state.validation_history[-2]
+                if (validation.problems == previous.problems
+                        and validation.required_fixes == previous.required_fixes
+                        and validation.overall_score <= previous.overall_score):
+                    break
+            # Infrastructure failures and empty feedback cannot guide a rewrite.
+            if "Retry validation" in validation.required_fixes or not (
+                validation.problems or validation.required_fixes
+            ):
+                break
+            try:
+                refined = await self.refine(
+                    state.query, state.context, state.current_answer, validation
+                )
+            except LLMError:
+                # Keep the last assessed draft and its failed status.
+                break
+            refined = _normalize_references(refined)
+            if not refined.strip() or refined.strip() == state.current_answer.strip():
+                break
+            state.current_answer = refined
         
         # If not validated, use the last attempt's answer
         if not state.is_validated:

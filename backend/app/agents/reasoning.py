@@ -1,41 +1,18 @@
-"""
-NyayamGPT - Reasoning Module (v2.0)
-===================================
-Production-grade Gemini API integration with OpenTelemetry tracing.
-
-Architecture follows Google/Anthropic best practices:
-- Service layer abstraction
-- Retry logic with exponential backoff
-- Structured JSON parsing with validation
-- Context window optimization
-- Comprehensive tracing
-"""
-
+"""Provider-neutral generation and structured responses for LangGraph."""
 import json
-import time
-import asyncio
-from collections import deque
-from functools import wraps
-from typing import Any, Callable, Optional, TypeVar, Type, Union
+import re
+from typing import Any, Optional, TypeVar, Type
 
-import google.generativeai as genai
 from opentelemetry import trace
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import logger
-from app.services.gemini_client import gemini_client
+from app.services.llm_client import LLMClient
 
-# Get tracer for this module
 tracer = trace.get_tracer(__name__)
-
-# Type variable for generic response parsing
 T = TypeVar("T", bound=BaseModel)
-
-# Constants
-MAX_CONTEXT_CHARS = 15000
-MAX_RETRY_ATTEMPTS = 3
-RETRY_BASE_DELAY = 0.5
+MAX_CONTEXT_CHARS = settings.llm_context_chars
 
 
 def escape_braces(text: str) -> str:
@@ -69,204 +46,52 @@ def truncate_context(text: str, max_chars: int = MAX_CONTEXT_CHARS) -> str:
     if not text or len(text) <= max_chars:
         return text
     
+    # Keep each ranked source identifiable, even if one record exceeds the budget.
+    parts = re.split(r"(?m)(?=^\[Document \d+\])", text)
+    parts = [part for part in parts if part]
+    if len(parts) > 1 and max_chars >= 180 * len(parts):
+        remaining = max_chars
+        pieces = []
+        for i, part in enumerate(parts):
+            budget = remaining // (len(parts) - i)
+            piece = _clip(part, budget)
+            pieces.append(piece)
+            remaining -= len(piece)
+        return "".join(pieces)
+    return _clip(text, max_chars)
+
+
+def _clip(text, max_chars):
+    if len(text) <= max_chars:
+        return text
+    marker = "\n[...truncated...]\n"
+    max_chars -= len(marker)
     # Keep first 60% and last 40% of text to preserve intro and conclusion
     first_part = int(max_chars * 0.6)
     last_part = max_chars - first_part
     
-    return text[:first_part] + "\n\n[...context truncated for optimization...]\n\n" + text[-last_part:]
+    return text[:first_part] + marker + text[-last_part:]
 
 
-def with_retry(max_attempts: int = MAX_RETRY_ATTEMPTS, base_delay: float = RETRY_BASE_DELAY):
-    """
-    Decorator for retry logic with exponential backoff.
-    
-    Args:
-        max_attempts: Maximum number of retry attempts
-        base_delay: Base delay between retries (doubles each attempt)
-    """
-    def decorator(func: Callable) -> Callable:
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            last_exception = None
-            for attempt in range(max_attempts):
-                try:
-                    return await func(*args, **kwargs)
-                except Exception as e:
-                    last_exception = e
-                    if attempt < max_attempts - 1:
-                        delay = base_delay * (2 ** attempt)
-                        logger.warning(
-                            f"Attempt {attempt + 1}/{max_attempts} failed for {func.__name__}: {e}. "
-                            f"Retrying in {delay:.1f}s..."
-                        )
-                        await asyncio.sleep(delay)
-            raise last_exception
-        return wrapper
-    return decorator
+class LLMService:
+    def __init__(self):
+        self.client = LLMClient()
 
+    @tracer.start_as_current_span("llm_generate")
+    async def generate(self, system_prompt, user_prompt, temperature=None, use_cache=True):
+        return await self.client.generate(system_prompt, user_prompt,
+                                          temperature=temperature, use_cache=use_cache)
 
-class GeminiService:
-    """
-    Service for interacting with Google Gemini API.
-    
-    Provides methods for generating text responses and structured JSON outputs
-    with OpenTelemetry tracing for observability and aggressive caching.
-    """
-    
-    _instance: Optional["GeminiService"] = None
-    
-    def __new__(cls) -> "GeminiService":
-        """Singleton pattern for Gemini service."""
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-    
-    def __init__(self) -> None:
-        """Initialize Gemini API client."""
-        if self._initialized:
-            return
-        
-        self.client = gemini_client
-        self._initialized = True
-        logger.info("GeminiService initialized using robust GeminiClient")
-    
-    @tracer.start_as_current_span("gemini_generate")
-    async def generate(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        temperature: Optional[float] = None,
-        use_cache: bool = True
-    ) -> str:
-        """
-        Generate a text response from Gemini with caching.
-        """
-        span = trace.get_current_span()
-        span.set_attribute("gemini.model", settings.gemini_model)
-        
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
-        
-        try:
-            # Use the robust client
-            result = await self.client.generate_content(full_prompt, use_cache=use_cache)
-            
-            span.set_attribute("gemini.response_length", len(result))
-            return result
-            
-        except Exception as e:
-            span.set_attribute("error", True)
-            span.set_attribute("error.message", str(e))
-            logger.error(f"Gemini generation failed: {e}")
-            raise
+    @tracer.start_as_current_span("llm_generate_json")
+    async def generate_json(self, system_prompt, user_prompt, response_schema=None, use_cache=True):
+        instruction = " Return only a complete JSON object."
+        if response_schema:
+            instruction += json.dumps(response_schema)
+        value = await self.client.generate(system_prompt + instruction, user_prompt,
+                                           structured=True, use_cache=use_cache)
+        return json.loads(value)
 
-    @tracer.start_as_current_span("gemini_generate_json")
-    async def generate_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        response_schema: Optional[dict] = None,
-        use_cache: bool = True
-    ) -> dict[str, Any]:
-        """
-        Generate a JSON response from Gemini with caching.
-        Includes robust truncated-JSON repair.
-        """
-        span = trace.get_current_span()
-        span.set_attribute("gemini.output_format", "json")
-        
-        # Add JSON instruction to prompt
-        json_instruction = "\n\nRespond with valid JSON only. No markdown, no explanations, just the JSON object. Keep arrays short (max 3 items each)."
-        
-        try:
-            response_text = await self.generate(
-                system_prompt + json_instruction,
-                user_prompt,
-                use_cache=use_cache
-            )
-            
-            # Clean response (remove markdown code blocks if present)
-            response_text = response_text.strip()
-            if response_text.startswith("```json"):
-                response_text = response_text[7:]
-            if response_text.startswith("```"):
-                response_text = response_text[3:]
-            if response_text.endswith("```"):
-                response_text = response_text[:-3]
-            response_text = response_text.strip()
-            
-            # Parse JSON
-            result = json.loads(response_text)
-            span.set_attribute("gemini.json_keys", list(result.keys()) if isinstance(result, dict) else "array")
-            
-            return result
-            
-        except json.JSONDecodeError as e:
-            # Attempt to repair truncated JSON
-            repaired = self._repair_truncated_json(response_text)
-            if repaired is not None:
-                span.set_attribute("gemini.json_repaired", True)
-                logger.warning("Repaired truncated JSON response")
-                return repaired
-            
-            span.set_attribute("error", True)
-            span.set_attribute("error.type", "json_parse_error")
-            logger.error(
-                "Failed to parse Gemini JSON response",
-                error=str(e),
-                response_preview=response_text[:200] if response_text else None
-            )
-            return {"error": "Failed to parse response", "raw": response_text}
-    
-    @staticmethod
-    def _repair_truncated_json(text: str) -> Optional[dict]:
-        """
-        Attempt to repair truncated JSON by closing open brackets/braces.
-        Handles common cases where Gemini output is cut off mid-response.
-        """
-        if not text or not text.strip():
-            return None
-        
-        text = text.strip()
-        
-        # Try progressively aggressive truncation + closure
-        for attempt in range(5):
-            try:
-                # Count open brackets/braces
-                open_braces = text.count('{') - text.count('}')
-                open_brackets = text.count('[') - text.count(']')
-                
-                repaired = text
-                
-                # If we're inside a string value (odd number of unescaped quotes after last key),
-                # try to close the string first
-                if repaired.rstrip()[-1:] not in ('}', ']', '"', ',', 'e', 'l', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'):
-                    repaired = repaired + '"'
-                
-                # Remove trailing comma if present
-                repaired = repaired.rstrip()
-                if repaired.endswith(','):
-                    repaired = repaired[:-1]
-                
-                # Close open brackets then braces
-                repaired += ']' * max(0, open_brackets)
-                repaired += '}' * max(0, open_braces)
-                
-                result = json.loads(repaired)
-                if isinstance(result, dict):
-                    return result
-            except json.JSONDecodeError:
-                # Truncate more aggressively: remove last partial element
-                # Find last complete element (last comma before truncation)
-                last_comma = text.rfind(',')
-                if last_comma > 0:
-                    text = text[:last_comma]
-                else:
-                    break
-        
-        return None
-    
-    @tracer.start_as_current_span("gemini_generate_structured")
+    @tracer.start_as_current_span("llm_generate_structured")
     async def generate_structured(
         self,
         system_prompt: str,
@@ -278,7 +103,7 @@ class GeminiService:
         Generate a structured response validated against a Pydantic model.
         """
         span = trace.get_current_span()
-        span.set_attribute("gemini.response_model", response_model.__name__)
+        span.set_attribute("llm.response_model", response_model.__name__)
         
         # Generate schema hint from model
         schema_hint = f"\n\nResponse must match this schema:\n{response_model.model_json_schema()}"
@@ -295,35 +120,35 @@ class GeminiService:
 
 
 # Singleton instance
-_gemini_service: Optional[GeminiService] = None
+_llm_service: Optional[LLMService] = None
 
 
-def get_gemini_service() -> GeminiService:
+def get_llm_service() -> LLMService:
     """
-    Get the Gemini service singleton.
+    Get the LLM service singleton.
     
     Returns:
-        GeminiService: Gemini service instance
+        LLMService: LLM service instance
     """
-    global _gemini_service
-    if _gemini_service is None:
-        _gemini_service = GeminiService()
-    return _gemini_service
+    global _llm_service
+    if _llm_service is None:
+        _llm_service = LLMService()
+    return _llm_service
 
 
 # =============================================================================
 # Convenience Functions with Tracing
 # =============================================================================
 
-@tracer.start_as_current_span("gemini_generate_wrapper")
-async def gemini_generate(
+@tracer.start_as_current_span("llm_generate_wrapper")
+async def llm_generate(
     system_prompt: str,
     user_prompt: str,
     json_output: bool = False,
     use_cache: bool = True
 ) -> str | dict[str, Any]:
     """
-    Generate a response from Gemini with caching.
+    Generate a response from LLM with caching.
     
     Args:
         system_prompt: System instructions
@@ -334,7 +159,7 @@ async def gemini_generate(
     Returns:
         str | dict: Generated response (text or parsed JSON)
     """
-    service = get_gemini_service()
+    service = get_llm_service()
     
     if json_output:
         return await service.generate_json(system_prompt, user_prompt, use_cache=use_cache)
@@ -358,7 +183,7 @@ async def classify_intent(query: str) -> dict[str, Any]:
     span = trace.get_current_span()
     span.set_attribute("query", query[:100])
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Classify the intent of this legal query.",
         INTENT_CLASSIFIER_PROMPT.format(query=escape_braces(query)),
         json_output=True,
@@ -390,7 +215,7 @@ async def translate_and_classify(query: str) -> dict[str, Any]:
     span = trace.get_current_span()
     span.set_attribute("query", query[:100])
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Detect language, translate to English if needed, and classify the legal query intent.",
         COMBINED_TRANSLATE_AND_CLASSIFY_PROMPT.format(query=escape_braces(query)),
         json_output=True,
@@ -426,7 +251,7 @@ async def rewrite_and_expand_query(query: str, clarification_context: str = "") 
     
     context = f"Additional context: {clarification_context}" if clarification_context else ""
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Rewrite and expand this legal query for optimal search.",
         COMBINED_REWRITE_AND_EXPAND_PROMPT.format(
             query=escape_braces(query),
@@ -456,7 +281,7 @@ async def expand_query(query: str) -> list[str]:
     """
     from app.agents.prompts import QUERY_EXPANSION_PROMPT
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Generate search queries.",
         QUERY_EXPANSION_PROMPT.format(query=escape_braces(query)),
         json_output=True,
@@ -495,7 +320,7 @@ async def generate_legal_draft(query: str, context: str) -> str:
     Draft the document now.
     """
     
-    return await gemini_generate(
+    return await llm_generate(
         DRAFTING_PROMPT,
         prompt,
         json_output=False,
@@ -516,7 +341,7 @@ async def generate_clarification(query: str) -> str:
     """
     from app.agents.prompts import CLARIFIER_PROMPT
     
-    return await gemini_generate(
+    return await llm_generate(
         "Ask a natural clarifying question to understand the user's legal query better.",
         CLARIFIER_PROMPT.format(query=escape_braces(query)),
         use_cache=True
@@ -536,7 +361,7 @@ async def translate_query(query: str) -> dict[str, str]:
     """
     from app.agents.prompts import QUERY_TRANSLATOR_PROMPT
     
-    return await gemini_generate(
+    return await llm_generate(
         "Detect language and translate to English if needed.",
         QUERY_TRANSLATOR_PROMPT.format(query=escape_braces(query)),
         json_output=True,
@@ -560,7 +385,7 @@ async def rewrite_query(query: str, clarification_context: str = "") -> str:
     
     context = f"Additional context: {clarification_context}" if clarification_context else ""
     
-    return await gemini_generate(
+    return await llm_generate(
         "Rewrite queries for optimal legal document search.",
         QUERY_REWRITER_PROMPT.format(
             query=escape_braces(query), 
@@ -571,7 +396,7 @@ async def rewrite_query(query: str, clarification_context: str = "") -> str:
 
 
 @tracer.start_as_current_span("generate_draft_answer")
-async def generate_draft_answer(query: str, context: str, language: str = "English", chat_history: list[dict[str, str]] = None) -> str:
+async def generate_draft_answer(query: str, context: str, language: str = "English", chat_history: list[dict[str, str]] = None, mode: str = "normal") -> str:
     """
     Generate a draft legal answer based on retrieved context with caching.
     
@@ -584,32 +409,32 @@ async def generate_draft_answer(query: str, context: str, language: str = "Engli
     Returns:
         str: Draft answer
     """
-    from app.agents.prompts import DRAFT_ANSWER_PROMPT, SYSTEM_PROMPT
+    from app.agents.prompts import DRAFT_ANSWER_PROMPT, MODE_SYSTEM_PROMPTS
     
     span = trace.get_current_span()
     span.set_attribute("context_length", len(context))
     span.set_attribute("language", language)
     
     # Truncate context to reduce input tokens (keeps first 60% + last 40%)
-    context = truncate_context(context, max_chars=15000)
+    context = truncate_context(context)
     span.set_attribute("truncated_context_length", len(context))
     
     # Format chat history (only last 3 messages to reduce tokens)
     history_text = ""
     if chat_history:
         history_text = "\n\nChat History:\n" + "\n".join(
-            [f"{msg['role'].title()}: {msg['content']}" for msg in chat_history[-3:]]
+            [f"{msg['role'].title()}: {truncate_context(msg['content'], 800)}" for msg in chat_history[-3:]]
         )
     
-    return await gemini_generate(
-        SYSTEM_PROMPT,
+    return await llm_generate(
+        MODE_SYSTEM_PROMPTS.get(mode, MODE_SYSTEM_PROMPTS["normal"]).replace("{language}", language),
         DRAFT_ANSWER_PROMPT.format(
             query=escape_braces(query),
             context=escape_braces(context),
             language=escape_braces(language),
             chat_history=escape_braces(history_text)
         ),
-        use_cache=True
+        use_cache=False
     )
 
 
@@ -632,9 +457,9 @@ async def validate_answer(query: str, context: str, draft_answer: str) -> dict[s
     span.set_attribute("draft_length", len(draft_answer))
     
     # Truncate context to reduce input tokens
-    context = truncate_context(context, max_chars=12000)
+    context = truncate_context(context)
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Validate this legal answer for accuracy, citations, and conversational tone.",
         VALIDATOR_PROMPT.format(
             query=escape_braces(query),
@@ -642,9 +467,15 @@ async def validate_answer(query: str, context: str, draft_answer: str) -> dict[s
             draft_answer=escape_braces(draft_answer)
         ),
         json_output=True,
-        use_cache=True
+        use_cache=False
     )
     
+    if not isinstance(result.get("is_valid"), bool) or not all(
+        isinstance(result.get(field), (int, float)) and not isinstance(result[field], bool)
+        and 0 <= result[field] <= 1
+        for field in ("faithfulness_score", "citation_accuracy", "completeness_score", "clarity_score")
+    ):
+        return {"error": "Incomplete validator response"}
     if isinstance(result, dict):
         span.set_attribute("is_valid", result.get("is_valid", False))
         span.set_attribute("faithfulness_score", result.get("faithfulness_score", 0))
@@ -676,9 +507,9 @@ async def refine_answer(
     from app.agents.prompts import REFINER_PROMPT
     
     # Truncate context to reduce input tokens
-    context = truncate_context(context, max_chars=12000)
+    context = truncate_context(context)
     
-    return await gemini_generate(
+    return await llm_generate(
         "Refine this legal answer to fix issues while keeping it natural and conversational.",
         REFINER_PROMPT.format(
             query=escape_braces(query),
@@ -687,7 +518,7 @@ async def refine_answer(
             issues=escape_braces("\n".join(f"- {i}" for i in issues)),
             fixes=escape_braces("\n".join(f"- {f}" for f in fixes))
         ),
-        use_cache=True
+        use_cache=False
     )
 
 
@@ -704,7 +535,7 @@ async def simplify_answer(answer: str) -> str:
     """
     from app.agents.prompts import SIMPLIFIER_PROMPT
     
-    return await gemini_generate(
+    return await llm_generate(
         "Polish this response for clarity while keeping it natural and professional.",
         SIMPLIFIER_PROMPT.format(answer=escape_braces(answer)),
         use_cache=True
@@ -733,7 +564,7 @@ async def extract_citations(text: str) -> list[dict[str, Any]]:
     # Fallback to LLM only if regex found nothing
     from app.agents.prompts import CITATION_EXTRACTOR_PROMPT
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Extract legal citations from text.",
         CITATION_EXTRACTOR_PROMPT.format(text=escape_braces(text)),
         json_output=True,
@@ -775,7 +606,7 @@ def extract_citations_regex(text: str) -> list[dict[str, Any]]:
         "hma": "HMA", "hindu marriage act": "HMA",
         "mva": "MVA", "motor vehicles act": "MVA",
         "nia": "NIA", "negotiable instruments act": "NIA",
-        "ida": "IDA", "industrial disputes act": "IDA",
+        "ida": "IDA", "industrial disputes act": "Industrial Disputes Act", "indian divorce act": "IDA",
         "pocso": "POCSO", "pocso act": "POCSO",
         "it act": "IT Act", "information technology act": "IT Act",
         "ndps": "NDPS", "ndps act": "NDPS",
@@ -788,35 +619,35 @@ def extract_citations_regex(text: str) -> list[dict[str, Any]]:
     
     # Pattern 1: "Section X of/under ACT" or "Section X ACT"
     pattern1 = re.compile(
-        r'[Ss]ection\s+([\d]+(?:\([^)]*\))?(?:\s*[-/]\s*[\d]+(?:\([^)]*\))?)?)\s+'
+        r'[Ss]ection\s+([\d]+[a-z]?(?:\([^)]*\))?(?:\s*[-/]\s*[\d]+(?:\([^)]*\))?)?)\s+'
         r'(?:of\s+|under\s+)?(?:the\s+)?'
-        r'(BNS|BNSS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*(?:\(Prevention of Atrocities\))?\s*Act|'
+        r'(BNSS|BNS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*(?:\(Prevention of Atrocities\))?\s*Act|'
         r'Constitution(?:\s+of\s+India)?|IPC|CrPC|'
         r'Bharatiya\s+Nyaya\s+Sanhita|Bharatiya\s+Nagarik\s+Suraksha\s+Sanhita|'
         r'Bharatiya\s+Sakshya\s+Adhiniyam|Hindu\s+Marriage\s+Act|Motor\s+Vehicles\s+Act|'
-        r'Negotiable\s+Instruments\s+Act|Industrial\s+Disputes\s+Act|'
+        r'Negotiable\s+Instruments\s+Act|Industrial\s+Disputes\s+Act|Indian\s+Divorce\s+Act|'
         r'Code\s+of\s+Civil\s+Procedure|Information\s+Technology\s+Act)',
         re.IGNORECASE
     )
     
     # Pattern 2: "ACT Section X" (e.g., "BNS Section 103")
     pattern2 = re.compile(
-        r'(BNS|BNSS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*Act|IPC|CrPC)\s+'
-        r'[Ss]ection\s+([\d]+(?:\([^)]*\))?(?:\s*[-/]\s*[\d]+(?:\([^)]*\))?)?)',
+        r'(BNSS|BNS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*Act|IPC|CrPC)\s+'
+        r'[Ss]ection\s+([\d]+[a-z]?(?:\([^)]*\))?(?:\s*[-/]\s*[\d]+(?:\([^)]*\))?)?)',
         re.IGNORECASE
     )
     
     # Pattern 3: "Sec X ACT" or "Sec. X ACT" (abbreviated)
     pattern3 = re.compile(
-        r'[Ss]ec\.?\s+([\d]+(?:\([^)]*\))?)\s+'
+        r'[Ss]ec\.?\s+([\d]+[a-z]?(?:\([^)]*\))?)\s+'
         r'(?:of\s+|under\s+)?(?:the\s+)?'
-        r'(BNS|BNSS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*Act|IPC|CrPC)',
+        r'(BNSS|BNS|BSA|CPC|HMA|MVA|NIA|IDA|POCSO|IT\s*Act|NDPS|SC/ST\s*Act|IPC|CrPC)',
         re.IGNORECASE
     )
     
     # Pattern 4: "Article X" (Constitution)
     pattern4 = re.compile(
-        r'[Aa]rticle\s+([\d]+[A-Za-z]?(?:\([^)]*\))?)\s*'
+        r'[Aa]rticle\s+([\d]+[A-Za-z]{0,2}\b(?:\([^)]*\))?)\s*'
         r'(?:of\s+)?(?:the\s+)?(?:Constitution(?:\s+of\s+India)?)?',
         re.IGNORECASE
     )
@@ -873,7 +704,8 @@ async def generate_constrained_answer(
     context: str, 
     classification: dict,
     language: str = "English", 
-    chat_history: list[dict[str, str]] = None
+    chat_history: list[dict[str, str]] = None,
+    mode: str = "normal"
 ) -> str:
     """
     Generate a CONSTRAINED legal answer using pre-computed classification.
@@ -893,7 +725,7 @@ async def generate_constrained_answer(
     Returns:
         str: Constrained draft answer
     """
-    from app.agents.prompts import CONSTRAINED_RAG_ANSWER_PROMPT, SYSTEM_PROMPT
+    from app.agents.prompts import CONSTRAINED_RAG_ANSWER_PROMPT, MODE_SYSTEM_PROMPTS
     
     span = trace.get_current_span()
     span.set_attribute("context_length", len(context))
@@ -901,14 +733,14 @@ async def generate_constrained_answer(
     span.set_attribute("offense_nature", classification.get("offense_nature", "unknown"))
     
     # Truncate context to reduce input tokens
-    context = truncate_context(context, max_chars=15000)
+    context = truncate_context(context)
     span.set_attribute("truncated_context_length", len(context))
     
     # Format chat history (only last 3 messages)
     history_text = ""
     if chat_history:
         history_text = "\n\nChat History:\n" + "\n".join(
-            [f"{msg['role'].title()}: {msg['content']}" for msg in chat_history[-3:]]
+            [f"{msg['role'].title()}: {truncate_context(msg['content'], 800)}" for msg in chat_history[-3:]]
         )
     
     # Extract classification fields
@@ -925,8 +757,8 @@ async def generate_constrained_answer(
         involves_caste=involves_caste
     )
     
-    return await gemini_generate(
-        SYSTEM_PROMPT,
+    return await llm_generate(
+        MODE_SYSTEM_PROMPTS.get(mode, MODE_SYSTEM_PROMPTS["normal"]).replace("{language}", language),
         CONSTRAINED_RAG_ANSWER_PROMPT.format(
             query=escape_braces(query),
             context=escape_braces(context + history_text),
@@ -937,7 +769,7 @@ async def generate_constrained_answer(
             involves_physical="Yes" if involves_physical else "No",
             involves_minor="Yes" if involves_minor else "No",
         ),
-        use_cache=True
+        use_cache=False
     )
 
 
@@ -968,7 +800,7 @@ async def validate_severity_match(
     offense_nature = classification.get("offense_nature", "unknown")
     severity_level = classification.get("severity_level", "unknown")
     
-    result = await gemini_generate(
+    result = await llm_generate(
         "Validate response severity matches offense classification.",
         OFFENSE_SEVERITY_VALIDATION_PROMPT.format(
             query=escape_braces(query),
@@ -985,3 +817,8 @@ async def validate_severity_match(
         span.set_attribute("escalation_detected", result.get("escalation_detected", False))
     
     return result
+
+
+# Compatibility for external callers; these use the configured provider.
+get_gemini_service = get_llm_service
+gemini_generate = llm_generate

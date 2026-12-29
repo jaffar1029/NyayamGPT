@@ -168,20 +168,25 @@ class IndianKanoonClient:
         
         # Build search query
         act_full_name = self._get_full_act_name(act)
-        query = f"{act_full_name} Section {section}"
+        label = "Article" if "constitution" in act_full_name.lower() else "Section"
+        query = f"{act_full_name} {label} {section}"
         
         result = await self.search(query)
         
         if not result.get("docs"):
             # Try alternative query format
-            query = f"Section {section} {act_full_name}"
+            query = f"{label} {section} {act_full_name}"
             result = await self.search(query)
         
         if result.get("docs"):
             # Get the best matching document
             best_doc = self._find_best_match(result["docs"], act, section)
             if best_doc:
+                title = re.sub(r"<[^>]+>", "", best_doc.get("title") or "")
+                provision = r"article|art\.?" if label == "Article" else r"section|sec\.?|§"
+                exact = re.search(rf"(?:{provision})\s*{re.escape(str(section))}(?![\w(])", title, re.I)
                 return {
+                    "verified": bool(exact and act_full_name.casefold() in title.casefold()),
                     "doc_id": best_doc.get("tid"),
                     "title": best_doc.get("title", ""),
                     "url": f"{KANOON_BASE_URL}/doc/{best_doc.get('tid')}/",
@@ -206,7 +211,7 @@ class IndianKanoonClient:
             "CPC": "Code of Civil Procedure",
             "IEA": "Indian Evidence Act",
             "HMA": "Hindu Marriage Act",
-            "IDA": "Industrial Disputes Act",
+            "IDA": "Indian Divorce Act",
             "MVA": "Motor Vehicles Act",
             "NIA": "Negotiable Instruments Act",
             "IT ACT": "Information Technology Act",

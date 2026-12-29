@@ -12,6 +12,8 @@ Each node is a pure function that:
 
 from typing import Any
 import traceback
+import time
+import re
 
 from opentelemetry import trace
 
@@ -35,6 +37,7 @@ from app.agents.reasoning import (
     rewrite_and_expand_query,
 )
 from app.agents.validator import validate_and_refine
+from app.services.llm_client import LLMError
 from app.rag.vectorstore import search_vectorstore, SearchResult
 from app.agents.query_classifier import (
     QueryClassifier, 
@@ -56,6 +59,66 @@ _query_classifier = QueryClassifier()
 MIN_RELEVANCE_SCORE = 0.3
 
 
+ACT_NAMES = {
+    "BNS": "Bharatiya Nyaya Sanhita", "BNSS": "Bharatiya Nagarik Suraksha Sanhita",
+    "BSA": "Bharatiya Sakshya Adhiniyam", "CPC": "Code of Civil Procedure",
+    "HMA": "Hindu Marriage Act", "IDA": "Indian Divorce Act",
+    "MVA": "Motor Vehicles Act", "NIA": "Negotiable Instruments Act",
+    "IPC": "Indian Penal Code", "COI": "Constitution of India", "CONSTITUTION": "Constitution of India",
+    "IT_ACT": "Information Technology Act", "CRPC": "Code of Criminal Procedure",
+    "INDUSTRIAL_DISPUTES_ACT": "Industrial Disputes Act",
+    "POCSO": "Protection of Children from Sexual Offences Act",
+}
+
+
+def _provision_filter(query: str) -> dict:
+    """Target both enriched and legacy metadata without changing the index."""
+    query = re.sub(r"\bNI\s+Act\b", "NIA", query, flags=re.I)
+    query = re.sub(r"\bIT Act\b", "IT_ACT", query, flags=re.I)
+    query = re.sub(r"\bCivil Procedure Code\b", "CPC", query, flags=re.I)
+    query = re.sub(r"\b(?:Indian )?Divorce Act\b", "IDA", query, flags=re.I)
+    acts = [code for code, name in ACT_NAMES.items()
+            if re.search(rf"\b(?:{code}|{name})\b", query, re.I)]
+    match = re.search(r"(?:\b(sec(?:tion)?s?|art(?:icle)?s?|rule|order|s|u/s)\.?\s*|§\s*)(\d+[a-z]{0,2})\b", query, re.I)
+    if not match and len(acts) == 1 and acts[0] not in {"CONSTITUTION", "COI"}:
+        match = re.search(rf"\b({acts[0]})\s+(\d{{1,3}}[a-z]?)\b", query, re.I)
+    article = match and (match[1] or "").lower().startswith("art")
+    filters = []
+    if article and not acts:
+        acts = ["COI", "CONSTITUTION"]
+    if acts:
+        names = list(dict.fromkeys(acts + [ACT_NAMES[a] for a in acts]))
+        filters.append({"$or": [{key: {"$in": names}} for key in ("law_code", "law", "act_name")]})
+    if match:
+        number = match[2].upper()
+        fields = ["article_number", "article"] if article else ["section_number", "section"]
+        if (match[1] or "").lower() in {"rule", "order"}:
+            kind = match[1].lower()
+            fields = [kind + "_number", kind]
+        tail = re.match(r"(?:(?:\s*,\s*|\s+(?:and|or)\s+)(?:(?:sections?|articles?)\s+)?\d+[a-z]{0,2}\b)*", query[match.end():], re.I)
+        numbers = [number] + re.findall(r"\d+[A-Z]{0,2}", tail[0].upper())
+        variants = numbers + [n + "." for n in numbers]
+        options = [{key: {"$in": variants}} for key in fields]
+        integers = [int(n) for n in numbers if n.isdigit()]
+        if integers:
+            options.extend({key: {"$in": integers}} for key in fields)
+        if article:
+            options.append({"section": {"$in": ["Article " + n for n in numbers]}})
+            if "COI" in acts or "CONSTITUTION" in acts:
+                options.extend([{"section": {"$in": numbers}}, {"section_number": {"$in": numbers}}])
+        filters.append({"$or": options})
+    return {"$and": filters} if len(filters) > 1 else next(iter(filters), {})
+
+
+def _definition_term(query: str) -> str:
+    match = re.match(
+        r"^(?:what is|define|give (?:a )?definition of)\s+(?:the (?:definition|meaning) of )?"
+        r"([a-z][a-z -]{1,55}?)(?:\s+(?:under|in|according to)\b|[?.]|$)",
+        query.strip(), re.I,
+    )
+    return match[1].strip() if match and len(match[1].split()) <= 3 else ""
+
+
 def _format_docs_as_context(docs: list[SearchResult]) -> str:
     """Format retrieved documents as context string with relevance filtering."""
     if not docs:
@@ -70,14 +133,19 @@ def _format_docs_as_context(docs: list[SearchResult]) -> str:
     context_parts = []
     for i, doc in enumerate(relevant_docs, 1):
         metadata = doc.metadata
-        # Include relevance score to help the LLM prioritize
+        # Enriched records repeat the law, title and classification keywords.
+        content = doc.text.strip()
+        header = f"{metadata.law} Section {metadata.section}\nTitle: {metadata.title}\n"
+        if content.startswith(header):
+            content = re.sub(r"^(?:Chapter:[^\n]*\n)?Topics:[^\n]*\n", "", content[len(header):]).strip()
+        content = re.sub(r"[ \t]+", " ", content)
         context_parts.append(
             f"[Document {i}] (Relevance: {doc.score:.2f})\n"
             f"Law: {metadata.law}\n"
             f"Section: {metadata.section}\n"
             f"Title: {metadata.title}\n"
-            f"Content: {doc.text}\n"
-            f"Source: {metadata.source_url or 'N/A'}\n"
+            f"Content: {content}\n"
+            + (f"Source: {metadata.source_url}\n" if metadata.source_url else "")
         )
     
     return "\n---\n".join(context_parts)
@@ -112,7 +180,18 @@ async def node_classify_intent(state: GraphState) -> GraphState:
     
     try:
         # Single combined LLM call: translate + classify
-        result = await translate_and_classify(query)
+        history = state.get("chat_history") or []
+        previous = [m["content"][:500] for m in history if m["role"] == "user"][-2:]
+        # Resolve references before retrieval, not just when drafting the answer.
+        classification_input = query
+        if previous:
+            classification_input = (
+                "Earlier user questions (context only): " + " | ".join(previous)
+                + "\nCurrent question: " + query
+                + "\nTranslate the current question as a standalone query. Resolve only clear "
+                  "follow-up references using earlier questions; retain Act and provision numbers."
+            )
+        result = await translate_and_classify(classification_input)
         
         english_query = result.get("translated_query", query)
         detected_lang = result.get("original_language", "English")
@@ -127,9 +206,10 @@ async def node_classify_intent(state: GraphState) -> GraphState:
             target_language = detected_lang
 
         # LOGGING FOR DEBUGGING
-        print(f"\n[COMBINED TRANSLATE+CLASSIFY] Input: '{query}'")
-        print(f"[COMBINED TRANSLATE+CLASSIFY] Detected: '{detected_lang}' | Intent: '{intent}' | Conf: {confidence}")
-        print(f"[COMBINED TRANSLATE+CLASSIFY] Translated: '{english_query}'\n")
+        if settings.debug:
+            print(f"\n[COMBINED TRANSLATE+CLASSIFY] Input: '{query}'")
+            print(f"[COMBINED TRANSLATE+CLASSIFY] Detected: '{detected_lang}' | Intent: '{intent}' | Conf: {confidence}")
+            print(f"[COMBINED TRANSLATE+CLASSIFY] Translated: '{english_query}'\n")
 
         span.set_attribute("detected_language", detected_lang)
         span.set_attribute("english_query", english_query)
@@ -155,6 +235,9 @@ async def node_classify_intent(state: GraphState) -> GraphState:
             "clarification_question": clarification_question
         }
         
+    except LLMError:
+        # A failed provider should not trigger more requests or web search.
+        raise
     except Exception as e:
         span.set_attribute("error", True)
         logger.error("Combined translate+classify failed", error=str(e))
@@ -163,7 +246,6 @@ async def node_classify_intent(state: GraphState) -> GraphState:
             "intent": "LEGAL_QUERY",
             "intent_confidence": 0.5,
             "needs_clarification": False,
-            "error": str(e)
         }
 
 
@@ -176,7 +258,7 @@ async def node_collect_missing_details(state: GraphState) -> GraphState:
     query = state["query"]
     
     try:
-        clarification = await generate_clarification(query)
+        clarification = state.get("clarification_question") or await generate_clarification(query)
         
         span.set_attribute("clarification_generated", True)
         
@@ -191,36 +273,8 @@ async def node_collect_missing_details(state: GraphState) -> GraphState:
         logger.error("Clarification generation failed", error=str(e))
         return {
             **state,
-            "needs_clarification": False,
-            "error": str(e)
-        }
-
-
-@tracer.start_as_current_span("node_collect_missing_details")
-async def node_collect_missing_details(state: GraphState) -> GraphState:
-    """
-    Generate clarifying questions when query is unclear.
-    """
-    span = trace.get_current_span()
-    query = state["query"]
-    
-    try:
-        clarification = await generate_clarification(query)
-        
-        span.set_attribute("clarification_generated", True)
-        
-        return {
-            **state,
-            "clarification_question": clarification,
-            "needs_clarification": True
-        }
-        
-    except Exception as e:
-        span.set_attribute("error", True)
-        logger.error("Clarification generation failed", error=str(e))
-        return {
-            **state,
-            "needs_clarification": False,
+            "needs_clarification": True,
+            "clarification_question": "Which law or legal issue would you like help with?",
             "error": str(e)
         }
 
@@ -319,6 +373,10 @@ async def node_rewrite_query(state: GraphState) -> GraphState:
     query = state["query"]
     
     try:
+        # Explicit lookups already bypass expansions in retrieval.
+        if (_provision_filter(state.get("original_query") or query) or _provision_filter(query)
+                or (state.get("mode") == "qa" and _definition_term(query))):
+            return {**state, "clarified_query": query, "expanded_queries": [query]}
         result = await rewrite_and_expand_query(query)
         
         if isinstance(result, dict):
@@ -386,21 +444,22 @@ def node_classify_query_for_constrained_rag(state: GraphState) -> GraphState:
         enhanced_query = build_hybrid_search_query(query, classification)
         
         # Log classification for debugging
-        print(f"\n{'='*60}")
-        print(f"[QUERY CLASSIFIER] Constrained RAG Pre-processing")
-        print(f"{'='*60}")
-        print(f"  Query: {query}")
-        print(f"  Offense Nature: {classification.offense_nature.value}")
-        print(f"  Severity: {classification.severity_level.value}")
-        print(f"  Confidence: {classification.confidence:.0%}")
-        print(f"  Contexts: caste={classification.involves_caste}, death={classification.involves_death}, minor={classification.involves_minor}")
-        print(f"  Include Keywords: {classification.must_include_keywords}")
-        print(f"  Exclude Keywords: {classification.must_exclude_keywords}")
-        print(f"  Topics: {classification.topic_filters}")
-        print(f"  Vector Filter: {vector_filter}")
-        print(f"  Enhanced Query: {enhanced_query}")
-        print(f"  Reasoning: {classification.reasoning}")
-        print(f"{'='*60}\n")
+        if settings.debug:
+            print(f"\n{'='*60}")
+            print(f"[QUERY CLASSIFIER] Constrained RAG Pre-processing")
+            print(f"{'='*60}")
+            print(f"  Query: {query}")
+            print(f"  Offense Nature: {classification.offense_nature.value}")
+            print(f"  Severity: {classification.severity_level.value}")
+            print(f"  Confidence: {classification.confidence:.0%}")
+            print(f"  Contexts: caste={classification.involves_caste}, death={classification.involves_death}, minor={classification.involves_minor}")
+            print(f"  Include Keywords: {classification.must_include_keywords}")
+            print(f"  Exclude Keywords: {classification.must_exclude_keywords}")
+            print(f"  Topics: {classification.topic_filters}")
+            print(f"  Vector Filter: {vector_filter}")
+            print(f"  Enhanced Query: {enhanced_query}")
+            print(f"  Reasoning: {classification.reasoning}")
+            print(f"{'='*60}\n")
         
         span.set_attribute("offense_nature", classification.offense_nature.value)
         span.set_attribute("severity", classification.severity_level.value)
@@ -504,27 +563,44 @@ def node_retrieve_docs(state: GraphState) -> GraphState:
     must_exclude = classification.get("must_exclude_keywords", []) if classification else []
     
     try:
-        all_docs = []
-        seen_ids = set()
+        started = time.perf_counter()
+        unique = {}
+        explicit = _provision_filter(state.get("original_query") or state["query"]) or _provision_filter(state["query"])
         
+        term = _definition_term(state["query"]) if not explicit else ""
         # Use enhanced query if available, plus original expanded queries
         search_queries = [enhanced_query] if enhanced_query != query else []
         search_queries.extend(expanded_queries)
+        if term:
+            search_queries = [state["query"], *search_queries, term]
+        if explicit:
+            search_queries = [state["query"]]
+            vector_filter = explicit
+            must_exclude = []
         
         # Search for each query WITH metadata filtering
-        for q in search_queries:
+        for q in dict.fromkeys(search_queries):
             # Apply vector store metadata filter
-            docs = search_vectorstore(q, k=settings.retrieval_top_k, filter_metadata=vector_filter if vector_filter else None)
+            docs = search_vectorstore(
+                q, k=settings.retrieval_top_k, filter_metadata=vector_filter or None,
+                exact_provision="$and" in explicit,
+                definition=term if q == state["query"] else "",
+            )
             for doc in docs:
                 # Deduplicate
-                doc_id = f"{doc.metadata.law}-{doc.metadata.section}"
-                if doc_id not in seen_ids:
-                    seen_ids.add(doc_id)
-                    all_docs.append(doc)
+                key = doc.embedding_id or (doc.metadata.doc_id, doc.metadata.law,
+                                           doc.metadata.section, doc.metadata.title,
+                                           doc.metadata.source_url, doc.text)
+                if key not in unique or doc.score > unique[key].score:
+                    unique[key] = doc
+            # A short definition does not need multiple searches for related offences.
+            if term and state.get("mode") == "qa" and docs and all(
+                d.metadata.title.strip(" \r\n\t(.:-").casefold() == term.casefold() for d in docs
+            ):
+                break
         
         # Sort by score and take top K
-        all_docs.sort(key=lambda x: x.score, reverse=True)
-        docs = all_docs[:settings.retrieval_top_k]
+        docs = sorted(unique.values(), key=lambda x: x.score, reverse=True)
         
         # POST-FILTERING: Apply keyword exclusions from classification
         # This catches cases where metadata filtering wasn't enough
@@ -538,23 +614,31 @@ def node_retrieve_docs(state: GraphState) -> GraphState:
                 if not should_exclude:
                     filtered_docs.append(doc)
                 else:
-                    print(f"  [CONSTRAINED RAG] EXCLUDED: {doc.metadata.law} {doc.metadata.section} (contains excluded term)")
+                    if settings.debug:
+                        print(f"  [CONSTRAINED RAG] EXCLUDED: {doc.metadata.law} {doc.metadata.section} (contains excluded term)")
             
             docs = filtered_docs
         
+        # Some indexed records are only an identifier and empty title/topics.
+        docs = [doc for doc in docs if doc.text.strip() and not re.fullmatch(
+            r"\w+ Section\s*[\dA-Za-z.]*\s*Title:\s*Topics:.*", doc.text.strip()
+        )][:settings.retrieval_top_k]
         # Log retrieved documents with scores for debugging
-        print(f"\n[CONSTRAINED RAG RETRIEVAL]")
-        print(f"  Query: {query}")
-        print(f"  Enhanced Query: {enhanced_query}")
-        print(f"  Metadata Filter: {vector_filter}")
-        print(f"  Exclusion Keywords: {must_exclude}")
-        print(f"  Results after filtering: {len(docs)} documents:")
+        if settings.debug:
+            print(f"\n[CONSTRAINED RAG RETRIEVAL]")
+            print(f"  Query: {query}")
+            print(f"  Enhanced Query: {enhanced_query}")
+            print(f"  Metadata Filter: {vector_filter}")
+            print(f"  Exclusion Keywords: {must_exclude}")
+            print(f"  Results after filtering: {len(docs)} documents:")
         for i, doc in enumerate(docs[:5]):  # Show top 5
-            print(f"    [{i+1}] Score: {doc.score:.3f} | {doc.metadata.law} {doc.metadata.section}: {doc.metadata.title[:50]}...")
+            if settings.debug:
+                print(f"    [{i+1}] Score: {doc.score:.3f} | {doc.metadata.law} {doc.metadata.section}: {doc.metadata.title[:50]}...")
         
         # Filter by relevance score
         relevant_docs = [doc for doc in docs if doc.score >= MIN_RELEVANCE_SCORE]
-        print(f"  After relevance filtering (>={MIN_RELEVANCE_SCORE}): {len(relevant_docs)} documents\n")
+        if settings.debug:
+            print(f"  After relevance filtering (>={MIN_RELEVANCE_SCORE}): {len(relevant_docs)} documents\n")
         
         span.set_attribute("docs_retrieved", len(docs))
         span.set_attribute("docs_relevant", len(relevant_docs))
@@ -562,11 +646,20 @@ def node_retrieve_docs(state: GraphState) -> GraphState:
         span.set_attribute("filter_applied", bool(vector_filter))
         
         # Format context
-        context = _format_docs_as_context(docs)
-        docs_list = _docs_to_dict_list(docs)
+        # Do not silently answer only the available half of a mixed lookup.
+        if "$and" in explicit:
+            number_filter = explicit["$and"][1]["$or"][0]
+            requested = {s.rstrip(".") for s in next(iter(number_filter.values()))["$in"]}
+            found = {re.sub(r"^ARTICLE ", "", d.metadata.section.upper()).rstrip(".")
+                     for d in relevant_docs}
+            if requested - found:
+                relevant_docs = []
+        context = _format_docs_as_context(relevant_docs)
+        docs_list = _docs_to_dict_list(relevant_docs)
         
         logger.info(
             "Constrained RAG retrieval completed",
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
             count=len(docs),
             relevant=len(relevant_docs),
             filter_applied=bool(vector_filter),
@@ -665,16 +758,21 @@ async def node_draft_answer(state: GraphState) -> GraphState:
     
     try:
         # Check if we have any context (local or web)
-        has_local_context = context and "No relevant documents found" not in context
-        has_web_context = len(related_cases) > 0
+        has_local_context = (
+            bool(context.strip()) and not context.startswith("No relevant documents found")
+            and state.get("local_docs_sufficient", True) and not state.get("error")
+        )
+        related_cases = [case for case in related_cases if (case.get("snippet") or "").strip()]
+        has_web_context = bool(related_cases)
         
-        if not has_local_context and not has_web_context:
-            from app.agents.prompts import NO_CONTEXT_RESPONSE
+        if not has_local_context and (not has_web_context or _missing_provision(state)):
+            from app.agents.prompts import NO_CONTEXT_RESPONSE, NO_EVIDENCE_BY_LANGUAGE
+            response = NO_EVIDENCE_BY_LANGUAGE.get(language, NO_CONTEXT_RESPONSE)
             return {
                 **state,
-                "draft_answer": NO_CONTEXT_RESPONSE,
-                "final_answer": NO_CONTEXT_RESPONSE,
-                "is_valid": True,  # Skip validation for no-context response
+                "draft_answer": response,
+                "final_answer": response,
+                "is_valid": False,
                 "awaiting_search_approval": True  # Ask user if they want internet search
             }
         
@@ -682,7 +780,8 @@ async def node_draft_answer(state: GraphState) -> GraphState:
         cases_context = ""
         if related_cases:
             cases_context = "\n\nRelated Legal Sources (Cases/Articles):\n" + "\n".join(
-                [f"- [{c['source']}] {c['title']}: {c['snippet']} ({c['url']})" for c in related_cases]
+                f"[Document {i}] [{c['source']}] {c['title']}: {c['snippet']} ({c['url']})"
+                for i, c in enumerate(related_cases, len(state.get("retrieved_docs", [])) + 1)
             )
         
         # If no local context but we have web context, use a generic header
@@ -692,28 +791,33 @@ async def node_draft_answer(state: GraphState) -> GraphState:
         full_context = context + cases_context
         
         # Use CONSTRAINED generation if classification available
-        if classification and classification.get("offense_nature") != "unknown":
-            print(f"\n[CONSTRAINED RAG] Using constrained generation")
-            print(f"  Offense Nature: {classification.get('offense_nature')}")
-            print(f"  Severity: {classification.get('severity_level')}")
-            print(f"  Involves Caste: {classification.get('involves_caste')}")
+        if (classification and classification.get("offense_nature") != "unknown"
+                and not _definition_term(query) and not _provision_filter(query)):
+            if settings.debug:
+                print(f"\n[CONSTRAINED RAG] Using constrained generation")
+                print(f"  Offense Nature: {classification.get('offense_nature')}")
+                print(f"  Severity: {classification.get('severity_level')}")
+                print(f"  Involves Caste: {classification.get('involves_caste')}")
             
             draft = await generate_constrained_answer(
                 query=query,
                 context=full_context,
                 classification=classification,
                 language=language,
-                chat_history=state.get("chat_history")
+                chat_history=state.get("chat_history"),
+                mode=state.get("mode", "normal")
             )
             span.set_attribute("constrained_generation", True)
         else:
             # Fallback to standard generation
-            print(f"\n[STANDARD RAG] Using standard generation (no classification)")
+            if settings.debug:
+                print(f"\n[STANDARD RAG] Using standard generation (no classification)")
             draft = await generate_draft_answer(
                 query, 
                 full_context, 
                 language,
-                chat_history=state.get("chat_history")
+                chat_history=state.get("chat_history"),
+                mode=state.get("mode", "normal")
             )
             span.set_attribute("constrained_generation", False)
         
@@ -724,6 +828,7 @@ async def node_draft_answer(state: GraphState) -> GraphState:
         return {
             **state,
             "draft_answer": draft,
+            "error": "",
             "context": full_context, # Update context for validation
             "awaiting_search_approval": False
         }
@@ -733,7 +838,9 @@ async def node_draft_answer(state: GraphState) -> GraphState:
         logger.error("Draft generation failed", error=str(e))
         return {
             **state,
-            "draft_answer": "**Unable to process this request.** Please try rephrasing your question or try again in a moment.",
+            "draft_answer": "The answer service is unavailable. Please try again later.",
+            "final_answer": "The answer service is unavailable. Please try again later.",
+            "is_valid": False,
             "error": str(e)
         }
 
@@ -754,12 +861,13 @@ async def node_draft_document(state: GraphState) -> GraphState:
             **state,
             "draft_answer": draft,
             "final_answer": draft,
-            "is_valid": True 
+            "is_valid": False
         }
     except Exception as e:
         logger.error("Draft generation failed", error=str(e))
         return {
             **state,
+            "final_answer": "The drafting service is unavailable. Please try again later.",
             "error": "Failed to generate draft."
         }
 
@@ -774,15 +882,16 @@ async def node_validate_answer(state: GraphState) -> GraphState:
     context = state.get("context", "")
     draft = state.get("draft_answer", "")
     
-    # Skip validation if already valid (e.g., no-context response)
-    if state.get("is_valid"):
+    # An evidence request is not a validated legal answer.
+    if state.get("is_valid") or state.get("awaiting_search_approval") or state.get("error"):
         return state
     
     try:
         final_answer, is_valid, history = await validate_and_refine(
             query=query,
             context=context,
-            answer=draft
+            answer=draft,
+            mode=state.get("mode", "normal")
         )
         
         span.set_attribute("is_valid", is_valid)
@@ -804,6 +913,7 @@ async def node_validate_answer(state: GraphState) -> GraphState:
             "final_answer": final_answer,
             "is_valid": is_valid,
             "validation_attempts": len(history),
+            "validation_unavailable": bool(history and "Retry validation" in history[-1].required_fixes),
             "issues": all_issues
         }
         
@@ -889,11 +999,12 @@ def node_validate_severity(state: GraphState) -> GraphState:
         
         severity_match = not escalation_detected
         
-        print(f"\n[SEVERITY VALIDATION (local)]")
-        print(f"  Offense: {offense_nature} | Severity: {severity_level}")
-        print(f"  Severity Match: {severity_match}")
-        print(f"  Escalation Detected: {escalation_detected}")
-        print(f"  Problematic Sections: {problematic_sections}")
+        if settings.debug:
+            print(f"\n[SEVERITY VALIDATION (local)]")
+            print(f"  Offense: {offense_nature} | Severity: {severity_level}")
+            print(f"  Severity Match: {severity_match}")
+            print(f"  Escalation Detected: {escalation_detected}")
+            print(f"  Problematic Sections: {problematic_sections}")
         
         span.set_attribute("severity_match", severity_match)
         span.set_attribute("escalation_detected", escalation_detected)
@@ -915,6 +1026,7 @@ def node_validate_severity(state: GraphState) -> GraphState:
             return {
                 **state,
                 "final_answer": answer + warning,
+                "is_valid": False,
                 "severity_validated": False,
                 "severity_issues": problematic_sections
             }
@@ -976,27 +1088,40 @@ async def node_extract_citations(state: GraphState) -> GraphState:
     related_cases = state.get("related_cases", [])
     
     try:
+        if state.get("awaiting_search_approval") or state.get("error") or state.get("validation_unavailable"):
+            return state
         # Fast regex extraction first (no LLM needed)
         citations = extract_citations_regex(answer)
         
-        # Only fall back to LLM if regex found nothing
+        # Resolve numbered references against the same ordered evidence used to draft.
         if not citations:
+            for index in dict.fromkeys(re.findall(r"\[(\d+)\]", answer)):
+                if 1 <= int(index) <= len(retrieved_docs):
+                    doc = retrieved_docs[int(index) - 1]
+                    if doc.get("law") and doc.get("section"):
+                        citations.append({key: doc.get(key, "") for key in ("law", "section", "title")})
+
+        # Only fall back to LLM if regex found nothing
+        if not citations and state.get("is_valid"):
             citations = await extract_citations(answer)
         
         span.set_attribute("extraction_method", "regex" if citations else "llm_fallback")
         
         # Enrich with source URLs from retrieved docs AND web search results
         for citation in citations:
+            citation["verified"] = False  # Only URL resolution can verify a link.
             found = False
             
             # 1. Check local retrieved docs
             for doc in retrieved_docs:
                 if (
-                    doc.get("law") == citation.get("law") and
+                    (doc.get("law") == citation.get("law") or
+                     (doc.get("law") in {"CONSTITUTION", "COI"} and
+                      citation.get("law") == "Constitution of India")) and
                     doc.get("section") == citation.get("section")
                 ):
                     citation["source_url"] = doc.get("source_url")
-                    citation["verified"] = True
+                    citation["title"] = citation.get("title") or doc.get("title", "")
                     found = True
                     break
             
@@ -1006,12 +1131,9 @@ async def node_extract_citations(state: GraphState) -> GraphState:
                 for case in related_cases:
                     if search_term.lower() in (case.get("title", "") + case.get("snippet", "")).lower():
                         citation["source_url"] = case.get("url")
-                        citation["verified"] = True
                         found = True
                         break
             
-            if not found:
-                citation["verified"] = False
         
         span.set_attribute("citations_count", len(citations))
         
@@ -1074,8 +1196,7 @@ async def node_resolve_citations(state: GraphState) -> GraphState:
     except Exception as e:
         span.set_attribute("error", True)
         logger.error("Citation resolution failed", error=str(e))
-        # Keep original citations if resolution fails
-        return state
+        return {**state, "citations": [{**c, "verified": False} for c in citations]}
 
 
 @tracer.start_as_current_span("node_finalize_response")
@@ -1140,7 +1261,7 @@ def should_clarify(state: GraphState) -> str:
 
 def should_validate(state: GraphState) -> str:
     """Determine if validation should be skipped."""
-    if state.get("is_valid"):
+    if state.get("is_valid") or state.get("awaiting_search_approval") or state.get("error"):
         return "skip_validation"
     return "validate"
 
@@ -1153,12 +1274,19 @@ def is_out_of_scope(state: GraphState) -> str:
     return "continue"
 
 
+def _missing_provision(state: GraphState) -> bool:
+    if state.get("local_docs_sufficient"):
+        return False
+    return any("$and" in _provision_filter(q) for q in
+               (state.get("original_query"), state.get("query")) if q)
+
+
 def should_search_web(state: GraphState) -> str:
     """Determine if web search is needed (Stage 2)."""
     # If local docs are sufficient (Stage 1), skip web search
-    if state.get("local_docs_sufficient", False):
+    if _missing_provision(state) or state.get("error"):
+        return "draft"
+    if state.get("mode") != "web" and state.get("local_docs_sufficient", False):
         return "draft"
     # Otherwise, trigger web search (Stage 2)
     return "search"
-
-    return "in_scope"

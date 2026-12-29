@@ -5,7 +5,7 @@ Production-grade agentic legal research assistant.
 
 This module provides the core AI agent functionality:
 - LangGraph workflow orchestration
-- Gemini LLM integration with structured prompts
+- Configurable LLM integration with structured prompts
 - Answer validation and refinement loop
 - Citation extraction and resolution
 
@@ -47,6 +47,8 @@ from app.agents.graph import (
 )
 
 from app.agents.reasoning import (
+    get_llm_service,
+    llm_generate,
     get_gemini_service,
     gemini_generate,
 )
@@ -73,6 +75,8 @@ __all__ = [
     "process_legal_query",
     "get_assistant_service",
     "LegalAssistantService",
+    "get_llm_service",
+    "llm_generate",
     "get_gemini_service",
     "gemini_generate",
     # Validation

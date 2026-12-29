@@ -146,6 +146,7 @@ class GraphState(TypedDict, total=False):
     # Validation
     is_valid: bool
     validation_attempts: int
+    validation_unavailable: bool
     issues: list[str]
     
     # Constrained RAG (NEW)

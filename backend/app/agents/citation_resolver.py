@@ -74,7 +74,7 @@ ACT_NAMES = {
     "CONSTITUTION": "Constitution of India",
     "HMA": "Hindu Marriage Act",
     "HINDU_MARRIAGE_ACT": "Hindu Marriage Act",
-    "IDA": "Industrial Disputes Act",
+    "IDA": "Indian Divorce Act",
     "INDUSTRIAL_DISPUTES_ACT": "Industrial Disputes Act",
     "NIA": "Negotiable Instruments Act",
     "NIA_ACT": "Negotiable Instruments Act",
@@ -127,7 +127,8 @@ class CitationResolver:
         span.set_attribute("act", act)
         span.set_attribute("section", section)
         
-        cache_key = f"{act.upper()}:{section}"
+        act_full_name = ACT_NAMES.get(act.upper().replace(" ", "_"), act)
+        cache_key = f"{act_full_name.casefold()}:{section}"
         
         # Check cache first
         if cache_key in self.cache:
@@ -140,9 +141,6 @@ class CitationResolver:
                 "verified": True
             }
         
-        # Get full act name for search
-        act_upper = act.upper().replace(" ", "_")
-        act_full_name = ACT_NAMES.get(act_upper, act)
         
         # Try Indian Kanoon API first
         try:
@@ -151,7 +149,9 @@ class CitationResolver:
                 act_full_name, section
             )
             
-            if kanoon_result and kanoon_result.get("url"):
+            if (kanoon_result and kanoon_result.get("doc_id") and kanoon_result.get("url")
+                    and "/search/" not in kanoon_result["url"]
+                    and kanoon_result.get("verified", True)):
                 url = kanoon_result["url"]
                 self.cache[cache_key] = url
                 span.set_attribute("url_found", True)
@@ -182,7 +182,6 @@ class CitationResolver:
         
         # Use Indian Kanoon fallback URL directly if API fails
         fallback_url = self._get_fallback_url(act, section)
-        self.cache[cache_key] = fallback_url
         span.set_attribute("url_found", True)
         span.set_attribute("source", "fallback")
         
@@ -243,7 +242,7 @@ class CitationResolver:
         for i, r in enumerate(resolved):
             if isinstance(r, Exception):
                 logger.warning(f"Citation resolution failed for {citations[i]}: {r}")
-                result.append(citations[i])
+                result.append({**citations[i], "verified": False})
             else:
                 result.append(r)
         
