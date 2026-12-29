@@ -54,11 +54,11 @@ class DocumentMetadata:
     def from_dict(cls, data: dict[str, Any]) -> "DocumentMetadata":
         """Create from dictionary."""
         return cls(
-            law=data.get("law", ""),
-            section=data.get("section", ""),
-            title=data.get("title", ""),
+            law=str(data.get("law") or data.get("law_code") or data.get("act_name") or ""),
+            section=str(data.get("section") or data.get("section_number") or data.get("article_number") or data.get("article") or ""),
+            title=str(data.get("title") or data.get("section_title") or data.get("article_title") or ""),
             source_url=data.get("source_url"),
-            doc_id=data.get("doc_id")
+            doc_id=data.get("doc_id") or data.get("section_id")
         )
 
 
@@ -168,10 +168,13 @@ class ChromaVectorStore(VectorStoreBase):
         )
         
         # Get or create collection
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            metadata={"hnsw:space": "cosine"}
-        )
+        if settings.environment == "production":
+            self.collection = self.client.get_collection(name=collection_name)
+        else:
+            self.collection = self.client.get_or_create_collection(
+                name=collection_name,
+                metadata={"hnsw:space": "cosine"}
+            )
         
         # Embedding service
         self.embedding_service = get_embedding_service()
@@ -276,7 +279,7 @@ class ChromaVectorStore(VectorStoreBase):
                 
                 search_results.append(SearchResult(
                     text=text,
-                    metadata=DocumentMetadata.from_dict(metadata_dict),
+                    metadata=DocumentMetadata.from_dict(metadata_dict or {}),
                     score=score,
                     embedding_id=doc_id
                 ))
@@ -511,7 +514,7 @@ class FAISSVectorStore(VectorStoreBase):
             
             search_results.append(SearchResult(
                 text=self.documents[idx],
-                metadata=DocumentMetadata.from_dict(metadata_dict),
+                metadata=DocumentMetadata.from_dict(metadata_dict or {}),
                 score=float(scores[0][i]),
                 embedding_id=self.ids[idx]
             ))
@@ -630,7 +633,25 @@ def get_default_vector_store() -> VectorStoreBase:
     global _default_store
     
     if _default_store is None:
-        _default_store = get_vector_store()
+        data = Path(__file__).resolve().parents[2] / "data"
+        stage = data / "staging"
+        marker = stage / "active-count"
+        if settings.environment == "production" and (
+            settings.vector_store_type != "chroma" or not marker.is_file()
+            or Path(settings.vector_db_path).resolve() != data / "vectorstore"
+            or marker.read_text().strip() != "3182"
+        ):
+            raise RuntimeError("Packaged legal snapshot is required")
+        if (settings.vector_store_type == "chroma" and marker.is_file()
+                and Path(settings.vector_db_path).resolve() == data / "vectorstore"):
+            if not (stage / "chroma" / "chroma.sqlite3").is_file():
+                raise RuntimeError("Activated legal snapshot is missing")
+            snapshot = ChromaVectorStore("legal_documents_staging", str(stage / "chroma"))
+            if snapshot.collection.count() != int(marker.read_text()):
+                raise RuntimeError("Activated legal snapshot count mismatch")
+            _default_store = snapshot
+        else:
+            _default_store = get_vector_store()
     
     return _default_store
 
@@ -638,7 +659,8 @@ def get_default_vector_store() -> VectorStoreBase:
 def search_vectorstore(
     query: str,
     k: int = 5,
-    filter_metadata: Optional[dict[str, Any]] = None
+    filter_metadata: Optional[dict[str, Any]] = None,
+    *, exact_provision: bool = False, definition: str = ""
 ) -> list[SearchResult]:
     """
     Search the default vector store.
@@ -651,4 +673,23 @@ def search_vectorstore(
     Returns:
         list[SearchResult]: Search results
     """
-    return get_default_vector_store().search(query, k, filter_metadata)
+    store = get_default_vector_store()
+    if isinstance(store, ChromaVectorStore) and (exact_provision or definition):
+        # A bounded exact metadata match needs no embedding or ANN ranking.
+        # For definitions match the entire title, not a qualified sub-offence.
+        match = store.collection.get(
+            where=filter_metadata,
+            where_document={"$contains": "Title: " + definition.title()} if definition else None,
+            include=["documents", "metadatas"],
+            limit=None if definition else k + 1,
+        )
+        hits = []
+        for ident, text, raw in zip(match["ids"], match["documents"], match["metadatas"]):
+            meta = DocumentMetadata.from_dict(raw or {})
+            if definition and meta.title.strip(" \r\n\t(.:-").casefold() != definition.casefold():
+                continue
+            if text and text.strip():
+                hits.append(SearchResult(text, meta, 1.0, ident))
+        if len(hits) <= k and (hits or exact_provision):
+            return hits
+    return store.search(query, k, filter_metadata)

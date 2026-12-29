@@ -320,6 +320,11 @@ async def initialize_vector_store(force_reindex: bool = False) -> int:
     service = get_indexing_service()
     stats = service.get_stats()
     current_count = stats.get("count", 0)
+    if getattr(service.vector_store, "collection_name", None) == "legal_documents_staging":
+        # Never mix legacy JSON with an activated, independently validated snapshot.
+        if force_reindex:
+            raise RuntimeError("Rebuild the legal snapshot separately")
+        return 0
     
     # Load all documents (JSON + PDF)
     documents = get_all_legal_data(use_json_files=True)

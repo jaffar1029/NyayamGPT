@@ -5,6 +5,7 @@ Text embedding generation using HuggingFace models for vector search.
 """
 
 import os
+import time
 from typing import Optional, TYPE_CHECKING
 
 import numpy as np
@@ -53,7 +54,9 @@ class EmbeddingService:
         """Lazy load the SentenceTransformer model."""
         if self._model is None:
             # Import here to avoid Keras 3 issues at module load time
+            started = time.perf_counter()
             from sentence_transformers import SentenceTransformer
+            imported = time.perf_counter()
             
             logger.info(
                 "Loading embedding model",
@@ -61,14 +64,21 @@ class EmbeddingService:
             )
             
             try:
-                self._model = SentenceTransformer(
-                    self.model_name,
-                    trust_remote_code=True
-                )
+                # Avoid Hub metadata requests on a warm installation.
+                try:
+                    self._model = SentenceTransformer(
+                        self.model_name, trust_remote_code=False, local_files_only=True
+                    )
+                except OSError:
+                    if settings.environment == "production":
+                        raise
+                    self._model = SentenceTransformer(self.model_name, trust_remote_code=False)
                 
                 logger.info(
                     "Embedding model loaded successfully",
                     model=self.model_name,
+                    import_ms=round((imported - started) * 1000),
+                    load_ms=round((time.perf_counter() - imported) * 1000),
                     dimension=self.dimension
                 )
             except Exception as e:
