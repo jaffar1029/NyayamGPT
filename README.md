@@ -10,7 +10,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![React 18](https://img.shields.io/badge/React-18.3+-61DAFB.svg?logo=react&logoColor=black)](https://reactjs.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Gemini 2.0](https://img.shields.io/badge/Gemini-2.0%20Flash-4285F4.svg?logo=google&logoColor=white)](https://ai.google.dev/)
+[![Groq](https://img.shields.io/badge/Groq-GPT--OSS%20120B-orange)](https://console.groq.com/docs/model/openai/gpt-oss-120b)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.2+-FF6F61.svg)](https://github.com/langchain-ai/langgraph)
 [![BNS 2023](https://img.shields.io/badge/BNS%202023-Supported-28A745.svg)](#-legal-datasets)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-brightgreen.svg)](#-contributing)
@@ -53,7 +53,7 @@
 
 ## 🔍 Overview
 
-**NyayamGPT** is a production-grade AI legal assistant that provides verified guidance on Indian law with exact statutory citations. It combines a multi-agent **LangGraph** orchestration pipeline, **Gemini 2.0 Flash**, and a local vector store of 11+ Indian legal acts to achieve:
+**NyayamGPT** is a production-grade AI legal assistant that provides verified guidance on Indian law with exact statutory citations. It combines a multi-agent **LangGraph** orchestration pipeline, **Groq GPT-OSS 120B**, and a local vector store of 11+ Indian legal acts to achieve:
 
 | Metric | Value |
 |--------|-------|
@@ -79,7 +79,7 @@ NyayamGPT addresses every dimension:
 |-----------|------------------------|
 | Complexity | Plain-language explanations with a 50+ term legal glossary |
 | Fragmentation | 11 major acts pre-indexed; automatic citation cross-referencing |
-| Cost | Built entirely on **free-tier APIs** (Gemini, DuckDuckGo, Indian Kanoon) |
+| Cost | Built entirely on **free-tier APIs** (Groq, DuckDuckGo, Indian Kanoon) |
 | Connectivity | Offline-first architecture with local FAISS / Chroma + SQLite |
 
 ---
@@ -109,7 +109,7 @@ NyayamGPT addresses every dimension:
 
 | Service | Provider |
 |---------|----------|
-| LLM | Google Gemini 2.0 Flash |
+| LLM | Groq GPT-OSS 120B (optional Gemini) |
 | Web Search | DuckDuckGo |
 | Legal Search | Indian Kanoon |
 | Embeddings | HuggingFace (e5-base-v2) |
@@ -163,7 +163,7 @@ Automatic detection and contextual translation preserving legal accuracy across 
 ### Performance & Reliability
 
 - Redis + in-memory caching for repeated queries
-- Multi-key Gemini rotation with automatic model fallback
+- Groq primary with explicit opt-in Gemini fallback
 - OpenTelemetry distributed tracing
 - Fully async FastAPI + SQLAlchemy
 
@@ -212,7 +212,7 @@ graph TB
     end
 
     subgraph AI Services
-        F[Gemini 2.0 Flash]
+        F[Groq GPT-OSS 120B]
         G[Sentence Transformers]
     end
 
@@ -312,7 +312,7 @@ sequenceDiagram
     participant Auth as Auth
     participant Agent as LangGraph
     participant Cache as Redis
-    participant LLM as Gemini
+    participant LLM as Configured provider
     participant VS as Vector Store
     participant IK as Indian Kanoon
 
@@ -338,7 +338,7 @@ sequenceDiagram
 
     Agent->>IK: Resolve citation URLs
     IK-->>Agent: URLs
-    Agent->>LLM: Simplify language
+    Agent->>Agent: Format answer and extract citations
     Agent-->>API: Final response
     API->>Cache: Store result
     API-->>FE: Stream response
@@ -357,7 +357,7 @@ sequenceDiagram
 <tr><td>SQLAlchemy</td><td>2.0+</td><td>Async ORM</td></tr>
 <tr><td>Pydantic</td><td>2.9+</td><td>Validation & settings</td></tr>
 <tr><td rowspan="6"><strong>AI / ML</strong></td>
-    <td>Google Gemini</td><td>2.0 Flash</td><td>Reasoning LLM (free tier)</td></tr>
+    <td>Groq</td><td>GPT-OSS 120B</td><td>Reasoning LLM (free tier)</td></tr>
 <tr><td>ChromaDB</td><td>0.5+</td><td>Vector database</td></tr>
 <tr><td>FAISS</td><td>1.8+</td><td>Offline vector store</td></tr>
 <tr><td>Sentence Transformers</td><td>3.0+</td><td>Embeddings (e5-base-v2)</td></tr>
@@ -403,7 +403,7 @@ cp .env.example .env
 Edit `.env` with the minimum required values:
 
 ```bash
-GEMINI_API_KEY=your_key_here          # https://makersuite.google.com/app/apikey
+GROQ_API_KEY=                        # Set privately via your environment
 JWT_SECRET=your_secret_min_32_chars   # openssl rand -hex 32
 ```
 
@@ -470,16 +470,40 @@ REDIS_URL=redis://localhost:6379/0     # optional in dev
 <summary><strong>AI / LLM (Free Tier)</strong></summary>
 
 ```bash
-GEMINI_API_KEY=your_primary_key
-GEMINI_FALLBACK_KEYS=key2,key3,key4
-GEMINI_MODEL=gemini-2.0-flash          # 15 RPM free
-GEMINI_FALLBACK_MODELS=gemini-1.5-flash,gemini-1.5-pro,gemini-2.0-flash-lite
-GEMINI_TEMPERATURE=0.1
-GEMINI_MAX_TOKENS=2048
-INDIAN_KANOON_TOKEN=your_token         # optional
+LLM_PROVIDER=groq
+GROQ_API_KEY=
+GROQ_MODEL=openai/gpt-oss-120b
+LLM_FALLBACK_PROVIDER=none
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.1-flash-lite
+INDIAN_KANOON_TOKEN=
 ```
 
-**Free-tier rate limits:** `gemini-2.0-flash` 15 RPM · `gemini-1.5-flash` 15 RPM · `gemini-1.5-pro` 2 RPM · `gemini-2.0-flash-lite` 30 RPM
+Use only free-plan projects. [Groq limits](https://console.groq.com/docs/rate-limits) vary by model and account.
+The two providers use HTTPX and their respective chat-completions endpoints, not the OpenAI service.
+Set LLM_PROVIDER=gemini to use Gemini alone. LLM_FALLBACK_PROVIDER=gemini explicitly permits
+sending failed prompts (including evidence and history) to Gemini. No key or model rotation.
+Check the provider account's billing settings; the app cannot determine account tier.
+
+**Calls per uncached query:** one classification/translation; legal questions add one rewrite
+(skipped for explicit provisions), one draft and one validation. Each useful refinement adds
+one rewrite and one revalidation, bounded by MAX_VALIDATION_ATTEMPTS. Citation extraction
+adds at most one LLM call when local parsing fails. Clarification reuses the classifier's question;
+document drafting adds one generation. A validated session cache hit uses no inference.
+A transient gateway error may retry once; 429 pauses the model per Retry-After.
+DDGS needs no key and runs once when local evidence is insufficient. Indian Kanoon uses
+INDIAN_KANOON_TOKEN for up to two searches per uncached citation; otherwise links are
+unverified. The optional Serper helper (SERPER_API_KEY) is not in the default graph.
+Embeddings and vector search stay local.
+
+**Minimal live check (optional, consumes free quota):** From the backend directory with the
+virtual environment activated, set a fresh GROQ_API_KEY privately in the process environment.
+Keep fallback disabled. Run the following with a synthetic input, not a user conversation:
+```sh
+python -c "import asyncio; from app.agents.reasoning import llm_generate; print(asyncio.run(llm_generate('Return JSON only.', 'Return a JSON object with ok set to true.', json_output=True, use_cache=False)))"
+```
+Expect a parsed object with ok=True. This single inference does not initialize ChromaDB.
+For a rate limit, wait for the provider reset rather than repeatedly running the check.
 
 </details>
 
@@ -699,7 +723,7 @@ for attempt in range(MAX_ATTEMPTS):        # max 3
 | Punjabi | `pa` | ⚠️ Beta |
 | Odia | `or` | ⚠️ Beta |
 
-**Pipeline:** Auto-detect language → Translate query to English → Semantic retrieval → Generate response via Gemini in target language → Preserve section numbers.
+**Pipeline:** Auto-detect language → Translate query to English → Semantic retrieval → Generate response via the configured model in target language → Preserve section numbers.
 
 ### Legal Glossary (50+ terms)
 
@@ -1083,8 +1107,8 @@ MIT License — Copyright (c) 2024–2026 NyayamGPT Contributors
 
 | Version | Date | Highlights |
 |---------|------|-----------|
-| **2.0.0** | feb 2026 | Modular prompt architecture · 2023 Criminal Codes (BNS, BNSS, BSA) · Mode-specific validation · PDF auto-indexing · Exponential backoff retry |
-| **1.0.0** | Dec 2025 | Initial release — 8 acts indexed, multi-language, citation verification, offline mode |
+| **2.0.0** | Jan 2026 | Modular prompt architecture · 2023 Criminal Codes (BNS, BNSS, BSA) · Mode-specific validation · PDF auto-indexing · Exponential backoff retry |
+| **1.0.0** | Dec 2024 | Initial release — 8 acts indexed, multi-language, citation verification, offline mode |
 
 ---
 
