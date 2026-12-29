@@ -42,7 +42,7 @@ interface ChatStore {
   clearAllSessions: () => void;
   
   addMessage: (message: Omit<Message, 'id' | 'timestamp'>) => void;
-  updateLastMessage: (content: string, citations?: Citation[]) => void;
+  updateLastMessage: (content: string, citations?: Citation[], sessionId?: string) => void;
   setMessageStreaming: (messageId: string, isStreaming: boolean) => void;
   
   setLoading: (loading: boolean) => void;
@@ -155,9 +155,8 @@ export const useChatStore = create<ChatStore>()(
         }));
       },
 
-      updateLastMessage: (content: string, citations?: Citation[]) => {
-        const { currentSessionId } = get();
-        console.log("updateLastMessage called:", { currentSessionId, content: content?.substring(0, 100), citations });
+      updateLastMessage: (content: string, citations?: Citation[], sessionId?: string) => {
+        const currentSessionId = sessionId ?? get().currentSessionId;
         if (!currentSessionId) {
           console.warn("No currentSessionId, cannot update message");
           return;
@@ -293,7 +292,9 @@ export const useChatStore = create<ChatStore>()(
             currentSessionId: newCurrentSessionId,
           });
           
-          console.log(`Loaded ${sessions.length} sessions from backend`);
+          if (newCurrentSessionId && !mergedSessions.find(s => s.id === newCurrentSessionId)?.messages.length) {
+            await get().loadSessionWithMessages(newCurrentSessionId);
+          }
         } catch (error) {
           console.error('Failed to load sessions from backend:', error);
           set({ isLoading: false, error: 'Failed to load chat history' });
@@ -303,13 +304,16 @@ export const useChatStore = create<ChatStore>()(
       // Load a specific session with its messages
       loadSessionWithMessages: async (sessionId: string) => {
         try {
+          set({ currentSessionId: sessionId });
           const sessionData: SessionWithMessages = await apiClient.getSession(sessionId);
           
           // Convert messages to local format
           const messages: Message[] = sessionData.messages.map(m => ({
             id: m.id,
             role: m.role,
-            content: m.content,
+            content: m.role === "assistant" && m.citations?.some(c => !c.verified)
+              ? "⚠️ **Some citation links are unverified. Check the original sources.**\n\n" + m.content
+              : m.content,
             citations: m.citations?.map(c => {
               // Backend may return either 'act' or 'law' field
               const actOrLaw = (c as any).law || (c as any).act || '';
@@ -329,11 +333,10 @@ export const useChatStore = create<ChatStore>()(
           // Update the session with messages
           set(state => ({
             sessions: state.sessions.map(session =>
-              session.id === sessionId
+              session.id === sessionId && !session.messages.length
                 ? { ...session, messages }
                 : session
             ),
-            currentSessionId: sessionId,
           }));
           
           console.log(`Loaded ${messages.length} messages for session ${sessionId}`);

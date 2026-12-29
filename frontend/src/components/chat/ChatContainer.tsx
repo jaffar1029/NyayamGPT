@@ -12,14 +12,16 @@ import { MessageBubble } from "./MessageBubble";
 import { InputBox } from "./InputBox";
 import { TrendingTopics } from "../features/TrendingTopics";
 import { ChatHeader } from "./ChatHeader";
-import { type ChatMode } from "@/styles/theme";
+import { modeConfig, type ChatMode } from "@/styles/theme";
 import type { Message } from "@/hooks/useChatStore";
 
 interface ChatContainerProps {
   messages: Message[];
   isLoading: boolean;
-  activeMode?: ChatMode; // Optional/Ignored
-  onModeChange?: (mode: ChatMode) => void; // Optional/Ignored
+  activeMode: ChatMode;
+  onModeChange: (mode: ChatMode) => void;
+  language: string;
+  onLanguageChange: (language: string) => void;
   onSendMessage: (message: string) => void;
   onStop?: () => void; // Added
   onTopicClick: (topic: string) => void;
@@ -29,6 +31,7 @@ interface ChatContainerProps {
 
 export function ChatContainer({
   messages,
+  activeMode, onModeChange, language, onLanguageChange,
   isLoading,
   onSendMessage,
   onStop, // Added
@@ -173,6 +176,20 @@ export function ChatContainer({
       {/* Input Area */}
       <div className='relative z-20 px-4 md:px-8 lg:px-32 pb-6 pt-2 bg-gradient-to-t from-background via-background/80 to-transparent'>
         <div className='max-w-4xl mx-auto'>
+          <div className="mb-2 flex gap-3 text-sm text-muted-foreground">
+            <select aria-label="Response mode" className="rounded-lg bg-background p-1"
+              value={activeMode} onChange={e => onModeChange(e.target.value as ChatMode)}>
+              {Object.entries(modeConfig).map(([id, item]) =>
+                <option key={id} value={id}>{item.name}</option>)}
+            </select>
+            <select aria-label="Response language" className="rounded-lg bg-background p-1"
+              value={language} onChange={e => onLanguageChange(e.target.value)}>
+              {Object.entries({ auto: "Auto-detect", en: "English", hi: "Hindi", bn: "Bengali",
+                ta: "Tamil", te: "Telugu", mr: "Marathi", gu: "Gujarati", kn: "Kannada",
+                ml: "Malayalam", pa: "Punjabi", or: "Odia" }).map(([id, label]) =>
+                <option key={id} value={id}>{label}</option>)}
+            </select>
+          </div>
           <InputBox
             onSend={onSendMessage}
             onStop={onStop}
@@ -180,9 +197,10 @@ export function ChatContainer({
             showAttachment
             showVoice
           />
-          <p className='text-center text-xs text-muted-foreground mt-3 opacity-60'>
-            NyayamGPT can make mistakes. Consider checking important
-            information.
+          <p className='text-center text-xs text-muted-foreground mt-3'>
+            Legal information only, not legal advice. Coverage is limited to eight central
+            Acts and selected constitutional articles. Amendments and state laws may be
+            missing. Verify sources and consult an advocate.
           </p>
         </div>
       </div>

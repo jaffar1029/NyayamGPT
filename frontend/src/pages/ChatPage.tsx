@@ -1,12 +1,15 @@
 import { useState, useCallback, useRef } from "react";
 import { ChatSidebar, ChatContainer } from "../components/chat";
 import { useChatStore } from "../hooks/useChatStore";
+import type { ChatMode } from "@/styles/theme";
 import { useTheme } from "../hooks/useTheme";
 import { apiClient } from "../api/client";
 import { SEOWrapper } from "../components/layout/SEOWrapper";
 
 export default function ChatPage() {
-  const [sidebarOpen, setSidebarOpen] = useState(true); // Default open on desktop
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1024);
+  const [mode, setMode] = useState<ChatMode>("normal");
+  const [language, setLanguage] = useState("auto");
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Use individual selectors for better reactivity
@@ -69,17 +72,15 @@ export default function ChatPage() {
           {
             message: content,
             session_id: isLocalSession ? undefined : activeSessionId,
-            language: "en",
-            mode: "deep", // Default to deep/unified mode
+            language,
+            mode,
           },
           abortController.signal
         );
 
-        console.log("Backend response:", response);
-
-        // If we had a local session, update it with the backend ID
-        if (isLocalSession && response.session_id) {
+        if (response.session_id && response.session_id !== activeSessionId) {
           replaceSessionId(activeSessionId, response.session_id);
+          activeSessionId = response.session_id;
         }
 
         // Update assistant message with response
@@ -98,18 +99,33 @@ export default function ChatPage() {
             section: c.section || "",
             title: c.title || "",
             url: c.url || "",
-            context: c.context || "Indian Kanoon",
+            context: c.context || (c.url?.includes("indiankanoon.org") ? "Indian Kanoon" : ""),
             verified: c.verified ?? false,
           })
         );
 
+        const warning = response.awaiting_search_approval
+          ? "Insufficient legal evidence. Verify the relevant law before relying on this answer."
+          : response.needs_clarification || response.intent === "CONVERSATIONAL"
+          ? ""
+          : response.validation_unavailable
+          ? "Unverified answer. The validation service was unavailable. Check the original sources before relying on it."
+          : !response.is_valid && response.validation_attempts > 0
+          ? "Validation failed. Check the legal claims against the original sources."
+          : !response.is_valid || !response.validation_attempts
+          ? "This answer has not been verified. Consult a qualified advocate before acting."
+          : citations.some((citation) => !citation.verified)
+          ? "Some citation links are unverified. Check the original sources."
+          : "";
+        const answer = response.answer || "I apologize, but I couldn't generate a response.";
         updateLastMessage(
-          response.answer || "I apologize, but I couldn't generate a response.",
-          citations
+          warning ? '⚠️ **' + warning + '**\n\n' + answer : answer,
+          citations,
+          activeSessionId
         );
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") {
-          console.log("Request aborted");
+          updateLastMessage("Response stopped.", [], activeSessionId);
           return;
         }
         console.error("Chat error:", error);
@@ -119,7 +135,8 @@ export default function ChatPage() {
             : "An unexpected error occurred";
         setError(errorMessage);
         updateLastMessage(
-          "I apologize, but an error occurred while processing your request. Please try again."
+          "I apologize, but an error occurred while processing your request. Please try again.",
+          [], activeSessionId
         );
       } finally {
         if (abortControllerRef.current === abortController) {
@@ -137,6 +154,8 @@ export default function ChatPage() {
       createNewSession,
       replaceSessionId,
       currentSessionId,
+      language,
+      mode,
     ]
   );
 
@@ -162,6 +181,10 @@ export default function ChatPage() {
 
         {/* Main content - New Premium ChatContainer */}
         <ChatContainer
+          activeMode={mode}
+          onModeChange={setMode}
+          language={language}
+          onLanguageChange={setLanguage}
           messages={messages}
           isLoading={isLoading}
           onSendMessage={handleSendMessage}

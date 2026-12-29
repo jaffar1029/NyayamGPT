@@ -97,7 +97,10 @@ export interface ChatResponse {
   citations: Citation[]
   language: string
   intent?: string
-  validation_passed: boolean
+  is_valid: boolean
+  validation_unavailable?: boolean
+  awaiting_search_approval?: boolean
+  needs_clarification?: boolean
   validation_attempts: number
   processing_time_ms: number
   trace_id?: string

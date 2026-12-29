@@ -93,6 +93,7 @@ export function ChatSidebar({ isOpen, onClose }: ChatSidebarProps) {
 
   const handleNewChat = () => {
     createNewSession();
+    if (window.innerWidth < 1024) onClose();
   };
 
   const handleSelectSession = async (sessionId: string) => {

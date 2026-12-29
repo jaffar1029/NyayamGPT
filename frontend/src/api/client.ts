@@ -4,8 +4,8 @@
 
 import type { ChatRequest, ChatResponse, HealthStatus, ApiError, SessionResponse, SessionWithMessages } from '../types'
 
-// Use environment variable or default to localhost backend
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+import { API_BASE_URL } from './base'
+import { authApi } from './auth'
 
 // Token storage keys (must match auth.ts)
 const ACCESS_TOKEN_KEY = 'nyayam_access_token';
@@ -41,7 +41,10 @@ class ApiClient {
       },
     }
 
-    const response = await fetch(url, config)
+    let response = await fetch(url, config)
+    if (response.status === 401 && await authApi.refreshTokens()) {
+      response = await fetch(url, { ...config, headers: { ...config.headers, ...this.getAuthHeaders() } })
+    }
 
     if (!response.ok) {
       const error: ApiError = await response.json().catch(() => ({
