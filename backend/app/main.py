@@ -9,7 +9,10 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Depends
+from fastapi.exceptions import RequestValidationError
+from app.auth.dependencies import get_current_active_user
+from app.core.request_limits import BodyLimit
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -43,6 +46,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     - Startup: Initialize database, cache, vector store, and tracing
     - Shutdown: Close all connections
     """
+    settings.validate_production()
     # Startup
     logger.info(
         "Starting NyayamGPT",
@@ -51,7 +55,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     )
     
     # Setup tracing
-    setup_tracing()
+    if settings.environment != "production":
+        setup_tracing()
     logger.info("Tracing setup complete")
     
     # Initialize database
@@ -73,14 +78,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     else:
         logger.warning("Cache service unavailable, running without caching")
     
-    # Initialize vector store in background to not block startup
-    try:
-        # Run in background task
+    if settings.environment == "production":
+        # Never start with an empty store or silently fall back to legacy data.
+        from app.rag.vectorstore import get_default_vector_store
+        store = get_default_vector_store()
+        model = store.embedding_service.model
+        if model.get_sentence_embedding_dimension() != 384:
+            raise RuntimeError("Embedding dimension does not match the snapshot")
+        hits = store.search("protection of life and personal liberty", 5)
+        if not any(hit.metadata.doc_id == "CONSTITUTION_21" for hit in hits):
+            raise RuntimeError("Semantic snapshot check failed")
+    else:
         import asyncio
         asyncio.create_task(initialize_vector_store())
-        logger.info("Vector store initialization started in background")
-    except Exception as e:
-        logger.warning(f"Vector store initialization warning: {e}")
     
     logger.info("NyayamGPT started successfully")
     
@@ -101,7 +111,7 @@ app = FastAPI(
     
     A multilingual, citation-backed legal assistant for India using:
     - Agentic RAG with LangGraph
-    - Google Gemini for reasoning
+    - Groq or Gemini for reasoning
     - Validator loops for accuracy
     - Chroma/FAISS vector store
     
@@ -113,6 +123,7 @@ app = FastAPI(
     """,
     version=settings.app_version,
     docs_url="/docs" if settings.debug else None,
+    openapi_url="/openapi.json" if settings.environment != "production" else None,
     redoc_url="/redoc" if settings.debug else None,
     lifespan=lifespan
 )
@@ -120,6 +131,16 @@ app = FastAPI(
 # Set up rate limiter
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+if settings.environment == "production":
+    app.add_middleware(BodyLimit)
+
+    @app.exception_handler(RequestValidationError)
+    async def safe_validation_error(request: Request, exc: RequestValidationError):
+        # Do not echo passwords, tokens or complete request bodies.
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": e["loc"], "msg": e["msg"]} for e in exc.errors()
+        ]})
 
 # Add CORS middleware
 app.add_middleware(
@@ -142,7 +163,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 async def request_context_middleware(request: Request, call_next):
     """Add request context for logging and tracing."""
     # Generate request ID
-    request_id = request.headers.get("X-Request-ID", generate_request_id())
+    request_id = generate_request_id()
     
     # Set context for logging
     set_request_context(
@@ -190,8 +211,11 @@ FastAPIInstrumentor.instrument_app(app)
 # Include routers
 app.include_router(health.router)
 app.include_router(auth_router)
-app.include_router(chat.router)
-app.include_router(documents.router, prefix="/documents", tags=["Documents"])
+if settings.environment == "production":
+    app.include_router(chat.router, dependencies=[Depends(get_current_active_user)])
+else:
+    app.include_router(chat.router)
+    app.include_router(documents.router, prefix="/documents", tags=["Documents"])
 
 
 

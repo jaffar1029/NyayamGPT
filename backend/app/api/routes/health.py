@@ -55,7 +55,7 @@ async def health_check() -> HealthCheck:
     description="Returns detailed health including all components"
 )
 @tracer.start_as_current_span("health_ready_check")
-async def readiness_check() -> DetailedHealth:
+async def readiness_check(response: Response) -> DetailedHealth:
     """
     Detailed readiness check.
 
@@ -78,13 +78,15 @@ async def readiness_check() -> DetailedHealth:
     if vs_health.status != "healthy":
         overall_status = "degraded"
 
-    # Check Gemini API
-    gemini_health = await _check_gemini()
-    components.append(gemini_health)
-    if gemini_health.status != "healthy":
+    # Check LLM configuration
+    llm_health = await _check_llm()
+    components.append(llm_health)
+    if llm_health.status != "healthy":
         overall_status = "degraded"
 
     span.set_attribute("overall_status", overall_status)
+    if overall_status != "healthy":
+        response.status_code = 503
     span.set_attribute("components_count", len(components))
 
     uptime = time.time() - _start_time
@@ -118,11 +120,11 @@ async def _check_database() -> ComponentHealth:
     """Check database connectivity."""
     start = time.time()
     try:
-        from app.db.session import async_session_factory
-        from sqlalchemy import text
+        from app.db.session import DatabaseManager
 
-        async with async_session_factory() as session:
-            await session.execute(text("SELECT 1"))
+        result = await DatabaseManager.health_check()
+        if result["status"] != "healthy":
+            return ComponentHealth(name="database", status="unhealthy", message="Connection failed")
 
         latency = (time.time() - start) * 1000
         return ComponentHealth(
@@ -136,7 +138,7 @@ async def _check_database() -> ComponentHealth:
         return ComponentHealth(
             name="database",
             status="unhealthy",
-            message=str(e)
+            message="Database unavailable"
         )
 
 
@@ -152,7 +154,7 @@ async def _check_vector_store() -> ComponentHealth:
         latency = (time.time() - start) * 1000
         return ComponentHealth(
             name="vector_store",
-            status="healthy",
+            status="healthy" if stats.get("count", 0) else "unhealthy",
             latency_ms=latency,
             message=f"Documents: {stats.get('count', 0)}"
         )
@@ -161,32 +163,16 @@ async def _check_vector_store() -> ComponentHealth:
         return ComponentHealth(
             name="vector_store",
             status="unhealthy",
-            message=str(e)
+            message="Vector store unavailable"
         )
 
 
-async def _check_gemini() -> ComponentHealth:
-    """Check Gemini API connectivity."""
-    start = time.time()
-    try:
-        import google.generativeai as genai
-
-        # Quick API check
-        genai.configure(api_key=settings.gemini_api_key)
-        model = genai.GenerativeModel(settings.gemini_model)
-
-        # Just check if model is accessible (don't actually call it)
-        latency = (time.time() - start) * 1000
-        return ComponentHealth(
-            name="gemini_api",
-            status="healthy",
-            latency_ms=latency,
-            message=f"Model: {settings.gemini_model}"
-        )
-    except Exception as e:
-        logger.error("Gemini health check failed", error=str(e))
-        return ComponentHealth(
-            name="gemini_api",
-            status="unhealthy",
-            message=str(e)
-        )
+async def _check_llm() -> ComponentHealth:
+    """Configuration only: health probes must not consume inference quota."""
+    missing = [name for name in settings.llm_models if not getattr(settings, name + "_api_key").strip()]
+    return ComponentHealth(
+        name="llm_config",
+        status="unhealthy" if missing else "healthy",
+        message=("Missing credentials: " + ", ".join(missing) if missing else
+                 "Configured (not probed): " + ", ".join(settings.llm_models.values()))
+    )

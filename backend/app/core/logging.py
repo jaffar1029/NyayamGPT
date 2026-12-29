@@ -72,6 +72,24 @@ def add_request_context(
     return event_dict
 
 
+def production_fields(logger, method, event):
+    # Only allow operational metrics. Some legacy event strings interpolate inputs.
+    safe = {key: event[key] for key in (
+        "timestamp", "level", "app", "version", "environment", "request_id",
+        "status_code", "method", "duration_ms", "elapsed_ms", "stage", "count",
+        "processing_time_ms", "is_valid", "validation_attempts",
+    ) if key in event}
+    message = event.get("event", "")
+    safe["event"] = message if message in {
+        "Request started", "Request completed", "Request failed", "Pipeline stage",
+        "Database connection healthy", "Database health check failed",
+        "ChromaDB initialized", "Embedding model loaded successfully",
+        "Starting NyayamGPT", "NyayamGPT started successfully", "Shutting down NyayamGPT",
+        "Chat request processed", "Chat request failed", "Unhandled exception",
+    } else "application." + method
+    return safe
+
+
 def setup_logging() -> None:
     """
     Configure structured logging for the application.
@@ -95,6 +113,7 @@ def setup_logging() -> None:
     if settings.environment == "production":
         # Production: JSON output
         processors: list[Processor] = shared_processors + [
+            production_fields,
             structlog.processors.JSONRenderer()
         ]
     else:
