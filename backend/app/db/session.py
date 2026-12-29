@@ -16,6 +16,8 @@ import asyncio
 import functools
 
 from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
+import ssl
 from sqlalchemy.exc import (
     DBAPIError,
     IntegrityError,
@@ -42,22 +44,33 @@ class DatabaseConfig:
     
     def __init__(self):
         self.url = self._get_async_url()
-        self.is_sqlite = "sqlite" in self.url
-        self.is_postgres = "postgresql" in self.url
+        self.is_sqlite = self.url.startswith("sqlite")
+        self.is_postgres = self.url.startswith("postgresql")
         
     def _get_async_url(self) -> str:
         """Convert database URL to async-compatible format."""
         url = settings.database_url
 
-        # Log the original URL for troubleshooting startup hangs
-        logger.info("Database URL loaded", url=url)
+        # Neon supplies libpq options that asyncpg does not accept as kwargs.
+        self.pg_args = {}
+        if url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
+            parsed = make_url(url).set(drivername="postgresql+asyncpg")
+            opts = parsed.query
+            mode = opts.get("sslmode", opts.get("ssl"))
+            if settings.environment == "production" or mode in ("require", "verify-ca", "verify-full"):
+                if mode not in (None, "require", "verify-ca", "verify-full"):
+                    raise ValueError("PostgreSQL requires verified TLS in production")
+                self.pg_args["ssl"] = ssl.create_default_context()
+            elif mode == "disable":
+                self.pg_args["ssl"] = False
+            elif mode:
+                raise ValueError("Unsupported PostgreSQL SSL mode")
+            if opts.get("channel_binding") == "require":
+                raise ValueError("Use a direct Neon URL with sslmode=verify-full and no channel_binding (asyncpg)")
+            return parsed.difference_update_query(["sslmode", "ssl", "channel_binding"]).render_as_string(hide_password=False)
         
         if url.startswith("sqlite:///"):
             return url.replace("sqlite:///", "sqlite+aiosqlite:///")
-        if url.startswith("postgresql://"):
-            return url.replace("postgresql://", "postgresql+asyncpg://")
-        if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql+asyncpg://")
         
         return url
     
@@ -70,8 +83,8 @@ class DatabaseConfig:
         if settings.environment == "production":
             return {
                 "poolclass": AsyncAdaptedQueuePool,
-                "pool_size": 20,
-                "max_overflow": 40,
+                "pool_size": 3,
+                "max_overflow": 2,
                 "pool_timeout": 30,
                 "pool_recycle": 1800,
                 "pool_pre_ping": True,
@@ -104,6 +117,9 @@ class DatabaseConfig:
         
         if self.is_sqlite:
             base["connect_args"] = {"check_same_thread": False}
+        elif self.is_postgres:
+            base["connect_args"] = self.pg_args
+            base["hide_parameters"] = True
         
         return base
 
@@ -140,7 +156,7 @@ class DatabaseManager:
         if cls._engine is None:
             async with cls._lock:
                 if cls._engine is None:
-                    logger.info("Creating async engine", url=db_config.url, pool_settings=db_config.pool_settings)
+                    logger.info("Creating async engine")
                     cls._engine = create_async_engine(
                         db_config.url,
                         **db_config.engine_settings,
@@ -221,7 +237,13 @@ class DatabaseManager:
             
             logger.info("Getting engine...")
             engine = await cls.get_engine()
-            logger.info(f"Engine obtained: {engine.url}")
+            if settings.environment == "production":
+                async with engine.connect() as conn:
+                    versions = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalars().all()
+                    if versions != ["0001"]:
+                        raise RuntimeError("Database migration required: alembic upgrade head")
+                cls._is_initialized = True
+                return
             
             logger.info("Creating tables...")
             logger.info("Running metadata.create_all")
