@@ -8,7 +8,7 @@ import json
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select, update, delete
+from sqlalchemy import select, update, delete, literal_column
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -226,6 +226,7 @@ async def create_chat_message(
         ChatMessage: Created message
     """
     message = ChatMessage(
+        created_at=datetime.utcnow(),
         session_id=session_id,
         role=role,
         content=content,
@@ -265,15 +266,19 @@ async def get_session_messages(
     Returns:
         list[ChatMessage]: Session messages
     """
+    order = [ChatMessage.created_at.desc()]
+    if db.get_bind().dialect.name == "sqlite":
+        # Older SQLite messages only have second-precision timestamps.
+        order.append(literal_column("chat_messages.rowid").desc())
     query = (
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(*order)
         .limit(limit)
     )
     
     result = await db.execute(query)
-    return list(result.scalars().all())
+    return list(reversed(result.scalars().all()))
 
 
 # =============================================================================

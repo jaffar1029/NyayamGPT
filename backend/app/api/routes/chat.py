@@ -129,7 +129,7 @@ async def chat(
         # Get chat history for context
         history_messages = await crud.get_session_messages(db, session_id, limit=10)
         
-        # Update title if this is the first message
+        # Set the title once, before returning the response.
         if len(history_messages) == 1:
             new_title = chat_request.message[:50] + ("..." if len(chat_request.message) > 50 else "")
             await crud.update_session_title(db, session_id, new_title)
@@ -144,9 +144,9 @@ async def chat(
                 })
         
         # Determine target language
-        # If the frontend sends "en" (default), we try to detect the actual language from the message
+        # Only automatic selection should follow the input language.
         target_language = chat_request.language
-        if not target_language or target_language == "en":
+        if not target_language or target_language == "auto":
             detected_code = detect_language(chat_request.message)
             target_language = get_language_name(detected_code)
         else:
@@ -165,7 +165,6 @@ async def chat(
         processing_time = int((time.time() - start_time) * 1000)
         
         # Log completion
-        print(f"[CHAT] [{chat_request.mode.upper()}] Query processed in {processing_time}ms")
         
         # Parse citations - handle both old and new format
         citations = []
@@ -175,6 +174,12 @@ async def chat(
                 law = c.get("act") or c.get("law") or ""
                 section = c.get("section") or ""
                 url = c.get("url") or c.get("source_url") or ""
+                source = c.get("source_url") or ""
+                if not c.get("verified") and source.startswith((
+                    "https://indiacode.gov.in/server/api/core/",
+                    "https://www.legislative.gov.in/static/uploads/",
+                )):
+                    url = source
                 
                 # Skip citations without both law and section
                 if not law or not section:
@@ -217,15 +222,6 @@ async def chat(
             processing_time
         )
         
-        # Update session title if it's a new session
-        if not chat_request.session_id:
-            background_tasks.add_task(
-                _update_session_title,
-                db,
-                session_id,
-                chat_request.message
-            )
-        
         logger.info(
             "Chat request processed",
             session_id=session_id,
@@ -235,13 +231,16 @@ async def chat(
         
         return ChatResponse(
             success=result.get("success", True),
+            mode=chat_request.mode,
+            language=target_language,
             answer=result.get("answer", ""),
             citations=citations,
             needs_clarification=result.get("needs_clarification", False),
             clarification_question=result.get("clarification_question"),
             awaiting_search_approval=result.get("awaiting_search_approval", False),
             session_id=session_id,
-            is_valid=result.get("is_valid", True),
+            is_valid=result.get("is_valid", False),
+            validation_unavailable=result.get("validation_unavailable", False),
             validation_attempts=result.get("validation_attempts", 0),
             intent=result.get("intent"),
             processing_time_ms=processing_time,
@@ -254,7 +253,7 @@ async def chat(
         
         raise HTTPException(
             status_code=500,
-            detail=f"Error processing your question: {str(e)}"
+            detail="Could not process your question. Please try again."
         )
 
 
@@ -264,7 +263,8 @@ async def chat(
     description="Process a legal question with streaming updates"
 )
 @tracer.start_as_current_span("api_chat_stream")
-async def chat_stream(request: ChatRequest):
+@limiter.limit("10/minute")
+async def chat_stream(request: Request, chat_request: ChatRequest):
     """
     Process a legal question with streaming response.
     
@@ -281,8 +281,8 @@ async def chat_stream(request: ChatRequest):
         service = get_assistant_service()
         
         async for chunk in service.process_query_stream(
-            query=request.message,
-            language=request.language
+            query=chat_request.message,
+            language=chat_request.language
         ):
             yield f"data: {json.dumps(chunk)}\n\n"
     
@@ -345,7 +345,7 @@ async def create_session(
 ) -> SessionResponse:
     """Create a new chat session."""
     # Use authenticated user's ID if available
-    user_id = str(current_user.id) if current_user else request.user_id
+    user_id = str(current_user.id) if current_user else None
     
     session = await crud.create_chat_session(
         db=db,
@@ -387,7 +387,7 @@ async def get_session(
     
     # Verify session belongs to user if authenticated
     user_id = str(current_user.id) if current_user else None
-    if session.user_id and user_id and session.user_id != user_id:
+    if session.user_id and session.user_id != user_id:
         raise HTTPException(status_code=403, detail="You don't have access to this session")
     
     messages = []
@@ -439,7 +439,7 @@ async def delete_session(
     
     # Verify session belongs to user if authenticated
     user_id = str(current_user.id) if current_user else None
-    if session.user_id and user_id and session.user_id != user_id:
+    if session.user_id and session.user_id != user_id:
         raise HTTPException(status_code=403, detail="You don't have access to this session")
     
     success = await crud.delete_chat_session(db, session_id)
@@ -504,20 +504,3 @@ async def _store_assistant_message(
         )
     except Exception as e:
         logger.error("Failed to store assistant message", error=str(e))
-
-
-async def _update_session_title(
-    db: AsyncSession,
-    session_id: str,
-    first_message: str
-) -> None:
-    """Update session title based on first message."""
-    try:
-        # Create a short title from the first message
-        title = first_message[:50]
-        if len(first_message) > 50:
-            title += "..."
-        
-        await crud.update_session_title(db, session_id, title)
-    except Exception as e:
-        logger.error("Failed to update session title", error=str(e))

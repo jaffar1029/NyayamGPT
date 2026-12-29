@@ -36,11 +36,13 @@ class ChatRequest(BaseModel):
         description="Response mode: normal, lawyer, qa, web, deep"
     )
     language: str = Field(
-        default="en",
-        description="Language for response (en, hi, etc.)"
+        default="auto",
+        max_length=10,
+        description="Language for response (auto, en, hi, etc.)"
     )
     session_id: Optional[str] = Field(
         default=None,
+        max_length=36,
         description="Session ID for conversation continuity"
     )
     user_id: Optional[str] = Field(
@@ -112,6 +114,7 @@ class ChatResponse(BaseModel):
     success: bool = Field(description="Whether request was successful")
     answer: str = Field(description="Legal answer or clarification question")
     mode: ModeType = Field(default="normal", description="Mode used for response")
+    language: str = Field(default="English", description="Requested response language")
     citations: list[Citation] = Field(
         default_factory=list,
         description="Legal citations referenced"
@@ -136,6 +139,7 @@ class ChatResponse(BaseModel):
         default=True,
         description="Whether answer passed validation"
     )
+    validation_unavailable: bool = False
     validation_attempts: int = Field(
         default=0,
         description="Number of validation attempts"
