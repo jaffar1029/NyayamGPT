@@ -18,9 +18,6 @@ langchain>=0.3.0
 langchain-core>=0.3.0
 langchain-community>=0.3.0
 
-# Gemini API
-google-generativeai>=0.8.0
-
 # Vector Store
 chromadb>=0.5.0
 faiss-cpu>=1.8.0
@@ -45,6 +42,7 @@ structlog>=24.0.0
 python-json-logger>=2.0.0
 
 # Web Search (DuckDuckGo - Free API)
+ddgs>=9.0.0
 duckduckgo-search>=7.0.0
 
 # Tracing / OpenTelemetry
@@ -58,6 +56,7 @@ opentelemetry-instrumentation-httpx>=0.46b0
 # Caching & Rate Limiting
 redis>=5.0.0
 slowapi>=0.1.9
+# Groq and optional Gemini chat completions; also used for citations
 httpx>=0.27.0
 aiohttp>=3.10.0
 
