@@ -110,6 +110,7 @@ def chat(api):
         st.subheader("What would you like to understand?")
         st.caption("Try: What does Article 21 of the Indian Constitution protect?")
     prompt = st.chat_input("Ask about Indian law", max_chars=2000)
+    st.bottom.caption("NyayamGPT can make mistakes. Verify important legal information before relying on it.")
     if prompt and prompt.strip():
         with st.spinner("Checking sources and preparing an answer…"):
             result = request("/chat", dict(message=prompt.strip(), mode=mode,
@@ -131,11 +132,12 @@ def chat(api):
 
 
 st.title("⚖️ NyayamGPT")
-st.caption("Indian law · Portfolio demo")
-st.info("Legal information only, not legal advice. Verify citations with a qualified advocate. "
-        "Chats are stored in Neon. Groq processes questions and relevant chat history. "
-        "Search providers may receive query terms even in Standard mode when local sources are insufficient. "
-        "Use fictional examples only. Do not enter personal or confidential details.")
+st.caption("Legal Intelligence")
+with st.expander("Legal & privacy information"):
+    st.caption("Legal information only, not legal advice. Verify citations with a qualified advocate. "
+               "Chats are stored in Neon. Groq processes questions and relevant chat history. "
+               "Search providers may receive query terms even in Standard mode when local sources are insufficient. "
+               "Use fictional examples only. Do not enter personal or confidential details.")
 try:
     api = backend()
     if "access" in state:
