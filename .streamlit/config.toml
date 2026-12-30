@@ -1,0 +1,10 @@
+[client]
+showErrorDetails = "none"
+toolbarMode = "viewer"
+
+[server]
+enableCORS = true
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false

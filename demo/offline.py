@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import time
 from unittest.mock import patch
 
 import bridge
@@ -12,9 +13,12 @@ from sqlalchemy import text
 from streamlit.testing.v1 import AppTest
 
 original = bridge.prepare
+DEMO = Path(__file__).resolve().parent
 
 
 def sqlite_setup(root, config):
+    # Never let real environment credentials override the offline fixtures.
+    os.environ.update(config)
     original(root, config)
     from app.main import app
     from app.db.session import DatabaseManager
@@ -24,7 +28,7 @@ def sqlite_setup(root, config):
     async def setup():
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(text(Path("demo/limits.sql").read_text()))
+            await conn.execute(text((DEMO / "limits.sql").read_text()))
             await conn.execute(text("CREATE TABLE alembic_version (version_num TEXT)"))
             await conn.execute(text("INSERT INTO alembic_version VALUES ('0001')"))
     import asyncio
@@ -45,8 +49,16 @@ def peak():
 def test():
     config = dict(DATABASE_URL="postgresql://offline:offline@localhost/test?sslmode=verify-full",
                   GROQ_API_KEY="offline", JWT_SECRET_KEY=secrets.token_hex(32))
+    started = time.perf_counter()
     api = bridge.Backend(config)
-    print("Ready", peak(), flush=True)
+    try:
+        print("Ready", peak(), "MiB after", round(time.perf_counter()-started, 2), "seconds", flush=True)
+        exercise(api)
+    finally:
+        api.close()
+
+
+def exercise(api):
     password = secrets.token_hex(10) + "Az!1"
 
     def signup(name):
@@ -112,7 +124,7 @@ def test():
     logged = api.call("/auth/login", dict(email="alice@example.org", password=password))
     assert sid in {row["id"] for row in api.call("/chat/sessions", token=logged["access_token"])}
     with patch.object(bridge, "Backend", return_value=api):
-        ui = AppTest.from_file("demo/streamlit_app.py", default_timeout=15).run()
+        ui = AppTest.from_file(str(DEMO / "streamlit_app.py"), default_timeout=15).run()
         assert not ui.exception and not ui.error, ui.error
         ui.text_input[0].input("alice@example.org")
         ui.text_input[1].input(password)

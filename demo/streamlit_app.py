@@ -1,10 +1,11 @@
 """Streamlit entry point. Run from the repository root."""
 import time
-from urllib.parse import urlsplit
 
 import streamlit as st
 
 from bridge import Backend, DemoError
+from runtime_assets import SetupError
+from display_safety import citation_label, plain_title
 
 st.set_page_config(page_title="NyayamGPT | Indian law", page_icon="⚖️", layout="centered")
 state = st.session_state
@@ -14,7 +15,15 @@ MODES = {"normal": "Standard", "lawyer": "Lawyer", "qa": "Q&A",
 
 @st.cache_resource(show_spinner="Checking legal sources and loading MiniLM…")
 def backend():
-    return Backend(st.secrets)
+    try:
+        return Backend(st.secrets)
+    except SetupError:
+        raise
+    except ImportError as exc:
+        raise SetupError("Check backend/app and install demo/requirements.txt with Python 3.11.") from exc
+    except Exception as exc:
+        raise SetupError("Startup failed. Check Neon TLS and migration 0001, run "
+                         "python demo/runtime_assets.py check, then restart the app.") from exc
 
 
 def remember(tokens):
@@ -27,7 +36,7 @@ def login(api):
     action = st.radio("Account", ["Sign in", "Create account"], horizontal=True)
     signup = action == "Create account"
     with st.form("account", clear_on_submit=True):
-        name = st.text_input("Full name") if signup else ""
+        name = st.text_input("Full name", max_chars=255) if signup else ""
         email = st.text_input("Email", max_chars=254)
         if signup:
             st.caption("Use 8–128 characters with upper and lower case, a digit and a symbol.")
@@ -55,8 +64,11 @@ def render(message, warning=None):
                 label += " — " + item["title"]
             st.text(label)
             url = item.get("url", "")
-            if urlsplit(url).scheme == "https" and urlsplit(url).hostname:
-                st.link_button("Official source" if item.get("verified") else "Reference · unverified", url)
+            source = citation_label(url)
+            if source:
+                st.link_button(source, url)
+            else:
+                st.caption("Source link unavailable. Check the provision independently.")
 
 
 def chat(api):
@@ -85,7 +97,7 @@ def chat(api):
             state.sid = None
         st.subheader("Recent conversations")
         for row in request("/chat/sessions"):
-            if st.button(row["title"], key="open_" + row["id"], use_container_width=True):
+            if st.button(plain_title(row["title"]), key="open_" + row["id"], use_container_width=True):
                 state.sid = row["id"]
 
     sid = state.get("sid")
@@ -121,13 +133,17 @@ def chat(api):
 st.title("⚖️ NyayamGPT")
 st.caption("Indian law · Portfolio demo")
 st.info("Legal information only, not legal advice. Verify citations with a qualified advocate. "
-        "Chats are saved and processed by external AI services. Do not enter confidential details.")
+        "Chats are stored in Neon. Groq processes questions and relevant chat history. "
+        "Search providers may receive query terms even in Standard mode when local sources are insufficient. "
+        "Use fictional examples only. Do not enter personal or confidential details.")
 try:
     api = backend()
     if "access" in state:
         chat(api)
     else:
         login(api)
+except SetupError as exc:
+    st.error(str(exc))
 except DemoError as exc:
     code = exc.args[0]
     if code == 429:
